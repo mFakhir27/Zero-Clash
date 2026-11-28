@@ -1,0 +1,1008 @@
+"""Application service orchestrating scheduling proposals, validation, and human approval."""
+
+from collections.abc import Callable
+import re
+from uuid import uuid4
+
+from zeroclash.domain.disruption import detect_affected_activity_ids
+from zeroclash.domain.exceptions import (
+    EntityNotFoundError,
+    ScheduleValidationError,
+    StaleProposalError,
+)
+from zeroclash.domain.models import (
+    SLOTS_PER_DAY,
+    Activity,
+    EntityUnavailability,
+    OperationType,
+    ProposalStatus,
+    RepairProposalContext,
+    ScheduleProposal,
+    ScheduleState,
+    compute_repair_context_fingerprint,
+    compute_schedule_state_fingerprint,
+    is_additional_resource_compatible,
+    is_primary_resource_compatible,
+    resolve_updated_preferences,
+    verify_sha256_fingerprint,
+)
+from zeroclash.domain.requests import (
+    AddActivityRequest,
+    RepairScheduleRequest,
+    UpdateActivityRequest,
+)
+from zeroclash.repository.base import ScheduleRepository
+from zeroclash.services.diff import compute_schedule_diff
+from zeroclash.solver.engine import solve_schedule
+from zeroclash.solver.status import SolverOutcomeStatus, SolverResult, describe_solver_status
+from zeroclash.validator.deterministic import ValidationResult, validate_schedule
+
+_APPROVABLE_SOLVER_STATUSES = frozenset(
+    {SolverOutcomeStatus.OPTIMAL.value, SolverOutcomeStatus.FEASIBLE.value}
+)
+
+
+def _generate_unique_activity_id(title: str, existing_ids: set[str]) -> str:
+    """Create a readable, collision-free activity identifier."""
+    slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:24] or "activity"
+    while True:
+        candidate = f"act_{slug}_{uuid4().hex[:6]}"
+        if candidate not in existing_ids:
+            return candidate
+
+
+class SchedulerService:
+    """Coordinates repository state, OR-Tools optimization, deterministic validation, and approval."""
+
+    def __init__(
+        self,
+        repository: ScheduleRepository,
+        solver_fn: Callable[..., SolverResult] = solve_schedule,
+        validator_fn: Callable[..., ValidationResult] = validate_schedule,
+        solver_timeout_seconds: float = 5.0,
+    ) -> None:
+        self.repository = repository
+        self.solver_fn = solver_fn
+        self.validator_fn = validator_fn
+        self.solver_timeout_seconds = solver_timeout_seconds
+
+    def _validate_activity_references(
+        self,
+        activity: Activity,
+        active_state: ScheduleState,
+        *,
+        strict_preferred_primary: bool = False,
+        strict_preferred_additional: bool = False,
+    ) -> None:
+        """Verify person, group, and preferred resources exist (and optionally match type/capacity)."""
+        people_by_id = {p.id: p for p in active_state.people}
+        groups_by_id = {g.id: g for g in active_state.groups}
+        resources_by_id = {r.id: r for r in active_state.resources}
+
+        if activity.person_id not in people_by_id:
+            raise EntityNotFoundError("person", activity.person_id)
+
+        if activity.group_id not in groups_by_id:
+            raise EntityNotFoundError("group", activity.group_id)
+
+        group = groups_by_id[activity.group_id]
+
+        for res_id in activity.preferred_resource_ids:
+            res = resources_by_id.get(res_id)
+            if res is None:
+                raise EntityNotFoundError("resource", res_id)
+            if strict_preferred_primary and not is_primary_resource_compatible(
+                res, activity.required_resource_type, group.size
+            ):
+                if res.resource_type != activity.required_resource_type:
+                    raise ScheduleValidationError(
+                        [
+                            f"Preferred room '{res.name}' has type '{res.resource_type.value}', "
+                            f"which does not match required type '{activity.required_resource_type.value}'."
+                        ]
+                    )
+                raise ScheduleValidationError(
+                    [
+                        f"Preferred room '{res.name}' (capacity {res.capacity}) cannot accommodate "
+                        f"group '{group.name}' (size {group.size})."
+                    ]
+                )
+
+        for res_id in activity.preferred_additional_resource_ids:
+            res = resources_by_id.get(res_id)
+            if res is None:
+                raise EntityNotFoundError("resource", res_id)
+            if strict_preferred_additional and not is_additional_resource_compatible(
+                res, activity.additional_resource_types
+            ):
+                raise ScheduleValidationError(
+                    [
+                        f"Preferred additional resource '{res.name}' has type "
+                        f"'{res.resource_type.value}', which does not match additional_resource_types."
+                    ]
+                )
+
+    def _validate_add_references(
+        self,
+        request: AddActivityRequest,
+        active_state: ScheduleState,
+    ) -> str:
+        """Validate referenced entities and return a unique activity ID for ADD."""
+        existing_activity_ids = {a.id for a in active_state.activities}
+
+        normalized_title = request.title.strip().casefold()
+        duplicate = next(
+            (
+                a
+                for a in active_state.activities
+                if a.group_id == request.group_id and a.title.strip().casefold() == normalized_title
+            ),
+            None,
+        )
+        if duplicate is not None:
+            groups_by_id = {g.id: g for g in active_state.groups}
+            group_label = groups_by_id[request.group_id].name if request.group_id in groups_by_id else request.group_id
+            raise ScheduleValidationError(
+                [
+                    f"A '{duplicate.title}' activity (activity_id='{duplicate.id}') already exists "
+                    f"for group '{group_label}'. This ADD request is ambiguous: clarify whether you "
+                    f"want to update that existing activity instead (use propose_update with "
+                    f"activity_id='{duplicate.id}'), or confirm this is a genuinely new, separate "
+                    "section (e.g. by giving it a distinguishing title) before adding a duplicate."
+                ]
+            )
+
+        if request.activity_id is not None:
+            if request.activity_id in existing_activity_ids:
+                raise ScheduleValidationError(
+                    [f"Activity ID '{request.activity_id}' already exists in active schedule."]
+                )
+            new_id = request.activity_id
+        else:
+            new_id = _generate_unique_activity_id(request.title, existing_activity_ids)
+
+        probe_activity = Activity(
+            id=new_id,
+            title=request.title,
+            person_id=request.person_id,
+            group_id=request.group_id,
+            duration_slots=request.duration_slots,
+            required_resource_type=request.required_resource_type,
+            additional_resource_types=list(request.additional_resource_types),
+            preferred_days=list(request.preferred_days),
+            preferred_start_slots=list(request.preferred_start_slots),
+            preferred_resource_ids=list(request.preferred_resource_ids),
+            preferred_additional_resource_ids=list(request.preferred_additional_resource_ids),
+        )
+        self._validate_activity_references(probe_activity, active_state)
+        return new_id
+
+    def _build_rejected_unapprovable_proposal(
+        self,
+        *,
+        active_state: ScheduleState,
+        operation: OperationType,
+        summary: str,
+        solver_status: str,
+        solver_message: str,
+        solve_time_ms: float,
+        errors: list[str],
+        affected_activity_ids: list[str] | None = None,
+    ) -> ScheduleProposal:
+        """Return an unsaved, non-approvable proposal explaining why scheduling failed."""
+        return ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=operation,
+            summary=summary,
+            proposed_state=active_state.model_copy(deep=True),
+            diffs=[],
+            moved_activity_ids=[],
+            affected_activity_ids=list(affected_activity_ids or []),
+            solver_status=solver_status,
+            solver_message=solver_message,
+            solve_time_ms=solve_time_ms,
+            validation_passed=False,
+            validation_errors=errors,
+            status=ProposalStatus.REJECTED,
+        )
+
+    def _build_no_changes_needed_proposal(
+        self,
+        *,
+        active_state: ScheduleState,
+        reason: str,
+        solver_message: str = "",
+        solve_time_ms: float = 0.0,
+    ) -> ScheduleProposal:
+        """Return an unsaved NO_CHANGES_NEEDED response without creating a PENDING proposal."""
+        msg = solver_message or describe_solver_status(SolverOutcomeStatus.NO_CHANGES_NEEDED)
+        return ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=OperationType.REPAIR,
+            summary=(
+                f"No changes needed for '{reason}': "
+                "no scheduled activities are affected by the reported disruption."
+            ),
+            proposed_state=active_state.model_copy(deep=True),
+            diffs=[],
+            moved_activity_ids=[],
+            affected_activity_ids=[],
+            solver_status=SolverOutcomeStatus.NO_CHANGES_NEEDED.value,
+            solver_message=msg,
+            solve_time_ms=solve_time_ms,
+            validation_passed=True,
+            validation_errors=[],
+            status=ProposalStatus.REJECTED,
+        )
+
+    def _validate_repair_request(
+        self,
+        request: RepairScheduleRequest,
+        active_state: ScheduleState,
+    ) -> None:
+        """Validate disruption structure and referenced entities before REPAIR solving."""
+        if not isinstance(request, RepairScheduleRequest):
+            raise ScheduleValidationError(
+                ["REPAIR requires a valid RepairScheduleRequest object."]
+            )
+
+        if not (
+            request.unavailable_people
+            or request.unavailable_resources
+            or request.unavailable_groups
+            or request.affected_activity_ids
+        ):
+            raise ScheduleValidationError(
+                [
+                    "REPAIR requires meaningful disruption information or explicit "
+                    "affected_activity_ids."
+                ]
+            )
+
+        people_by_id = {p.id: p for p in active_state.people}
+        groups_by_id = {g.id: g for g in active_state.groups}
+        resources_by_id = {r.id: r for r in active_state.resources}
+        activities_by_id = {a.id: a for a in active_state.activities}
+
+        def _validate_entries(
+            entries: list[EntityUnavailability],
+            valid_ids: set[str],
+            entity_type: str,
+        ) -> None:
+            for entry in entries:
+                if entry.entity_id not in valid_ids:
+                    raise EntityNotFoundError(entity_type, entry.entity_id)
+                if not entry.windows:
+                    raise ScheduleValidationError(
+                        [f"Disruption entry for {entity_type} '{entry.entity_id}' has no time windows."]
+                    )
+                for win in entry.windows:
+                    if not (0 <= win.start_slot < win.end_slot <= SLOTS_PER_DAY):
+                        raise ScheduleValidationError(
+                            [
+                                f"Disruption window for {entity_type} '{entry.entity_id}' has "
+                                f"invalid slot range [{win.start_slot}, {win.end_slot})."
+                            ]
+                        )
+
+        _validate_entries(request.unavailable_people, set(people_by_id), "person")
+        _validate_entries(request.unavailable_resources, set(resources_by_id), "resource")
+        _validate_entries(request.unavailable_groups, set(groups_by_id), "group")
+
+        for act_id in request.affected_activity_ids:
+            if act_id not in activities_by_id:
+                raise EntityNotFoundError("activity", act_id)
+
+    def propose_add(self, request: AddActivityRequest) -> ScheduleProposal:
+        """Propose adding a new activity without moving, modifying, or removing existing ones."""
+        active_state = self.repository.get_active_schedule()
+        new_activity_id = self._validate_add_references(request, active_state)
+
+        new_activity = Activity(
+            id=new_activity_id,
+            title=request.title,
+            person_id=request.person_id,
+            group_id=request.group_id,
+            duration_slots=request.duration_slots,
+            required_resource_type=request.required_resource_type,
+            additional_resource_types=list(request.additional_resource_types),
+            preferred_days=list(request.preferred_days),
+            preferred_start_slots=list(request.preferred_start_slots),
+            preferred_resource_ids=list(request.preferred_resource_ids),
+            preferred_additional_resource_ids=list(request.preferred_additional_resource_ids),
+        )
+
+        working_state = active_state.model_copy(deep=True)
+        working_state.activities.append(new_activity)
+
+        locked_ids = {a.id for a in active_state.activities}
+        baseline_map = {a.activity_id: a for a in active_state.assignments}
+        required_days = set(request.required_days) if request.required_days else None
+        required_start_slots = (
+            set(request.required_start_slots) if request.required_start_slots else None
+        )
+
+        solver_result = self.solver_fn(
+            working_state,
+            operation=OperationType.ADD,
+            locked_activity_ids=locked_ids,
+            target_activity_id=new_activity_id,
+            allow_move_others=False,
+            baseline_assignments=baseline_map,
+            timeout_seconds=self.solver_timeout_seconds,
+            required_days=required_days,
+            required_start_slots=required_start_slots,
+        )
+
+        if solver_result.status not in (
+            SolverOutcomeStatus.OPTIMAL,
+            SolverOutcomeStatus.FEASIBLE,
+        ):
+            reason = solver_result.message or (
+                f"Solver ended with status {solver_result.status.value}."
+            )
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.ADD,
+                summary=f"Cannot add '{new_activity.title}': {reason}",
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=[reason],
+            )
+
+        candidate_state = working_state.model_copy(
+            deep=True,
+            update={"assignments": solver_result.assignments},
+        )
+        validation = self.validator_fn(
+            baseline_state=active_state,
+            candidate_state=candidate_state,
+            operation=OperationType.ADD,
+            allow_move_others=False,
+            required_days=required_days,
+            required_start_slots=required_start_slots,
+        )
+        diff_report = compute_schedule_diff(active_state, candidate_state)
+
+        combined_errors = list(validation.errors)
+        if diff_report.moved_existing_count > 0:
+            combined_errors.append(
+                f"ADD policy violation: {diff_report.moved_existing_count} existing activity(s) moved."
+            )
+
+        if not validation.passed or combined_errors:
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.ADD,
+                summary=(
+                    f"Proposed addition of '{new_activity.title}' failed independent validation: "
+                    + "; ".join(combined_errors)
+                ),
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=combined_errors,
+            )
+
+        added_item = next(
+            (item for item in diff_report.items if item.activity_id == new_activity_id),
+            None,
+        )
+        summary = (
+            added_item.summary
+            if added_item is not None
+            else f"Added '{new_activity.title}' ({new_activity_id})."
+        )
+
+        proposal = ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=OperationType.ADD,
+            summary=summary,
+            proposed_state=candidate_state,
+            diffs=diff_report.items,
+            moved_activity_ids=diff_report.moved_activity_ids,
+            solver_status=solver_result.status.value,
+            solver_message=solver_result.message,
+            solve_time_ms=solver_result.solve_time_ms,
+            validation_passed=True,
+            validation_errors=[],
+            validated_state_hash=compute_schedule_state_fingerprint(candidate_state),
+            status=ProposalStatus.PENDING,
+        )
+        return self.repository.save_proposal(proposal)
+
+    def propose_update(self, request: UpdateActivityRequest) -> ScheduleProposal:
+        """Propose updating an existing activity, protecting other activities unless permitted."""
+        active_state = self.repository.get_active_schedule()
+        existing_index = next(
+            (
+                idx
+                for idx, act in enumerate(active_state.activities)
+                if act.id == request.activity_id
+            ),
+            None,
+        )
+        if existing_index is None:
+            raise EntityNotFoundError("activity", request.activity_id)
+
+        existing_activity = active_state.activities[existing_index]
+        people_by_id = {p.id: p for p in active_state.people}
+        groups_by_id = {g.id: g for g in active_state.groups}
+        resources_by_id = {r.id: r for r in active_state.resources}
+
+        target_person_id = (
+            request.person_id if request.person_id is not None else existing_activity.person_id
+        )
+        if target_person_id not in people_by_id:
+            raise EntityNotFoundError("person", target_person_id)
+
+        target_group_id = (
+            request.group_id if request.group_id is not None else existing_activity.group_id
+        )
+        target_group = groups_by_id.get(target_group_id)
+        if target_group is None:
+            raise EntityNotFoundError("group", target_group_id)
+
+        target_required_type = (
+            request.required_resource_type
+            if request.required_resource_type is not None
+            else existing_activity.required_resource_type
+        )
+        target_additional_types = (
+            list(request.additional_resource_types)
+            if request.additional_resource_types is not None
+            else list(existing_activity.additional_resource_types)
+        )
+
+        resolved_primary_prefs, resolved_add_prefs = resolve_updated_preferences(
+            existing_activity,
+            target_group_id=target_group_id,
+            target_group_size=target_group.size,
+            target_required_type=target_required_type,
+            target_additional_types=target_additional_types,
+            requested_preferred_primary=request.preferred_resource_ids,
+            requested_preferred_additional=request.preferred_additional_resource_ids,
+            resources_by_id=resources_by_id,
+        )
+
+        updates: dict[str, object] = {
+            "preferred_resource_ids": resolved_primary_prefs,
+            "preferred_additional_resource_ids": resolved_add_prefs,
+        }
+        for field_name in (
+            "title",
+            "person_id",
+            "group_id",
+            "duration_slots",
+            "required_resource_type",
+            "additional_resource_types",
+            "preferred_days",
+            "preferred_start_slots",
+        ):
+            val = getattr(request, field_name)
+            if val is not None:
+                updates[field_name] = list(val) if isinstance(val, list) else val
+
+        updated_activity = existing_activity.model_copy(deep=True, update=updates)
+
+        # required_days/required_start_slots are transient hard solve-time constraints, not
+        # persisted Activity fields, so a request specifying only those must not be treated
+        # as a no-op even though the Activity definition itself is unchanged.
+        has_explicit_requirement = bool(request.required_days) or bool(request.required_start_slots)
+        if (
+            updated_activity.model_dump() == existing_activity.model_dump()
+            and not has_explicit_requirement
+        ):
+            raise ScheduleValidationError(
+                [
+                    f"Update request for activity '{request.activity_id}' specifies no actual "
+                    "changes compared to the current schedule."
+                ]
+            )
+
+        self._validate_activity_references(
+            updated_activity,
+            active_state,
+            strict_preferred_primary=request.preferred_resource_ids is not None,
+            strict_preferred_additional=request.preferred_additional_resource_ids is not None,
+        )
+
+        working_state = active_state.model_copy(deep=True)
+        working_state.activities[existing_index] = updated_activity
+
+        locked_ids = (
+            set()
+            if request.allow_move_others
+            else {a.id for a in active_state.activities if a.id != request.activity_id}
+        )
+        baseline_map = {a.activity_id: a for a in active_state.assignments}
+        required_days = set(request.required_days) if request.required_days else None
+        required_start_slots = (
+            set(request.required_start_slots) if request.required_start_slots else None
+        )
+
+        solver_result = self.solver_fn(
+            working_state,
+            operation=OperationType.UPDATE,
+            locked_activity_ids=locked_ids,
+            target_activity_id=request.activity_id,
+            allow_move_others=request.allow_move_others,
+            baseline_assignments=baseline_map,
+            timeout_seconds=self.solver_timeout_seconds,
+            required_days=required_days,
+            required_start_slots=required_start_slots,
+        )
+
+        if solver_result.status not in (
+            SolverOutcomeStatus.OPTIMAL,
+            SolverOutcomeStatus.FEASIBLE,
+        ):
+            reason = solver_result.message or (
+                f"Solver ended with status {solver_result.status.value}."
+            )
+            if (
+                solver_result.status == SolverOutcomeStatus.INFEASIBLE
+                and not request.allow_move_others
+            ):
+                reason = (
+                    f"{reason} (allow_move_others=False prevented relocating other activities.)"
+                )
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.UPDATE,
+                summary=f"Cannot update '{updated_activity.title}': {reason}",
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=[reason],
+            )
+
+        candidate_state = working_state.model_copy(
+            deep=True,
+            update={"assignments": solver_result.assignments},
+        )
+        validation = self.validator_fn(
+            baseline_state=active_state,
+            candidate_state=candidate_state,
+            operation=OperationType.UPDATE,
+            allow_move_others=request.allow_move_others,
+            target_activity_id=request.activity_id,
+            update_request=request,
+            required_days=required_days,
+            required_start_slots=required_start_slots,
+        )
+        diff_report = compute_schedule_diff(
+            active_state,
+            candidate_state,
+            target_activity_id=request.activity_id,
+        )
+
+        combined_errors = list(validation.errors)
+        if not request.allow_move_others and diff_report.moved_non_target_count > 0:
+            combined_errors.append(
+                f"UPDATE policy violation: {diff_report.moved_non_target_count} unrelated activity(s) moved "
+                "without allow_move_others=True."
+            )
+
+        if not validation.passed or combined_errors:
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.UPDATE,
+                summary=(
+                    f"Proposed update of '{updated_activity.title}' failed independent validation: "
+                    + "; ".join(combined_errors)
+                ),
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=combined_errors,
+            )
+
+        target_item = next(
+            (item for item in diff_report.items if item.activity_id == request.activity_id),
+            None,
+        )
+        summary = (
+            target_item.summary
+            if target_item is not None
+            else f"Updated '{updated_activity.title}' ({request.activity_id})."
+        )
+        if diff_report.moved_non_target_count > 0:
+            summary = (
+                f"{summary} Moved {diff_report.moved_non_target_count} other activity(s)."
+            )
+
+        proposal = ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=OperationType.UPDATE,
+            summary=summary,
+            proposed_state=candidate_state,
+            diffs=diff_report.items,
+            moved_activity_ids=diff_report.moved_activity_ids,
+            solver_status=solver_result.status.value,
+            solver_message=solver_result.message,
+            solve_time_ms=solver_result.solve_time_ms,
+            validation_passed=True,
+            validation_errors=[],
+            validated_state_hash=compute_schedule_state_fingerprint(candidate_state),
+            status=ProposalStatus.PENDING,
+        )
+        return self.repository.save_proposal(proposal)
+
+    def propose_repair(self, request: RepairScheduleRequest) -> ScheduleProposal:
+        """Propose a clash-free repair for unavailability disruptions, preserving unaffected classes unless permitted."""
+        active_state = self.repository.get_active_schedule()
+        self._validate_repair_request(request, active_state)
+
+        detected_affected = detect_affected_activity_ids(active_state, request)
+        explicit_affected = set(request.affected_activity_ids)
+        resolved_affected = detected_affected | explicit_affected
+
+        if not resolved_affected:
+            return self._build_no_changes_needed_proposal(
+                active_state=active_state,
+                reason=request.reason,
+            )
+
+        sorted_affected = sorted(resolved_affected)
+        locked_ids = (
+            set()
+            if request.allow_move_others
+            else {a.id for a in active_state.activities if a.id not in resolved_affected}
+        )
+        baseline_map = {a.activity_id: a for a in active_state.assignments}
+
+        solver_result = self.solver_fn(
+            active_state.model_copy(deep=True),
+            operation=OperationType.REPAIR,
+            locked_activity_ids=locked_ids,
+            affected_activity_ids=resolved_affected,
+            allow_move_others=request.allow_move_others,
+            extra_unavailability=request,
+            baseline_assignments=baseline_map,
+            timeout_seconds=self.solver_timeout_seconds,
+        )
+
+        if solver_result.status == SolverOutcomeStatus.NO_CHANGES_NEEDED:
+            return self._build_no_changes_needed_proposal(
+                active_state=active_state,
+                reason=request.reason,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+            )
+
+        if solver_result.status not in (
+            SolverOutcomeStatus.OPTIMAL,
+            SolverOutcomeStatus.FEASIBLE,
+        ):
+            reason = solver_result.message or (
+                f"Solver ended with status {solver_result.status.value}."
+            )
+            if (
+                solver_result.status == SolverOutcomeStatus.INFEASIBLE
+                and not request.allow_move_others
+            ):
+                reason = (
+                    f"{reason} (allow_move_others=False prevented relocating unaffected activities.)"
+                )
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.REPAIR,
+                summary=f"Cannot repair schedule for '{request.reason}': {reason}",
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=[reason],
+                affected_activity_ids=sorted_affected,
+            )
+
+        candidate_state = active_state.model_copy(
+            deep=True,
+            update={"assignments": solver_result.assignments},
+        )
+        validation = self.validator_fn(
+            baseline_state=active_state,
+            candidate_state=candidate_state,
+            operation=OperationType.REPAIR,
+            allow_move_others=request.allow_move_others,
+            affected_activity_ids=resolved_affected,
+            extra_unavailability=request,
+        )
+        diff_report = compute_schedule_diff(
+            active_state,
+            candidate_state,
+            affected_activity_ids=resolved_affected,
+        )
+
+        combined_errors = list(validation.errors)
+        if not request.allow_move_others and diff_report.moved_unaffected_count > 0:
+            combined_errors.append(
+                f"REPAIR policy violation: {diff_report.moved_unaffected_count} unaffected "
+                "activity(s) moved without allow_move_others=True."
+            )
+
+        if not validation.passed or combined_errors:
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.REPAIR,
+                summary=(
+                    f"Proposed repair for '{request.reason}' failed independent validation: "
+                    + "; ".join(combined_errors)
+                ),
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=combined_errors,
+                affected_activity_ids=sorted_affected,
+            )
+
+        repair_context = RepairProposalContext(
+            reason=request.reason,
+            unavailable_people=list(request.unavailable_people),
+            unavailable_resources=list(request.unavailable_resources),
+            unavailable_groups=list(request.unavailable_groups),
+            explicit_affected_activity_ids=list(request.affected_activity_ids),
+            resolved_affected_activity_ids=sorted_affected,
+            allow_move_others=request.allow_move_others,
+        )
+        summary = (
+            f"Repair for '{request.reason}': {len(resolved_affected)} affected, "
+            f"{len(diff_report.moved_affected_activity_ids)} affected moved, "
+            f"{diff_report.moved_unaffected_count} unaffected moved."
+        )
+
+        proposal = ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=OperationType.REPAIR,
+            summary=summary,
+            proposed_state=candidate_state,
+            diffs=diff_report.items,
+            moved_activity_ids=diff_report.moved_activity_ids,
+            affected_activity_ids=sorted_affected,
+            repair_context=repair_context,
+            solver_status=solver_result.status.value,
+            solver_message=solver_result.message,
+            solve_time_ms=solver_result.solve_time_ms,
+            validation_passed=True,
+            validation_errors=[],
+            validated_state_hash=compute_schedule_state_fingerprint(candidate_state),
+            validated_context_hash=compute_repair_context_fingerprint(repair_context),
+            status=ProposalStatus.PENDING,
+        )
+        return self.repository.save_proposal(proposal)
+
+    def approve_proposal(
+        self,
+        proposal_id: str,
+        actor: str = "human",
+    ) -> ScheduleState:
+        """Commit an approved, validated pending proposal if active revision matches base_revision."""
+        proposal = self.repository.get_proposal(proposal_id)
+        active_state = self.repository.get_active_schedule()
+
+        if proposal.status == ProposalStatus.STALE:
+            raise StaleProposalError(
+                proposal_id=proposal_id,
+                expected_revision=proposal.base_revision,
+                actual_revision=active_state.revision_number,
+            )
+
+        if proposal.status != ProposalStatus.PENDING:
+            raise ScheduleValidationError(
+                [
+                    f"Proposal '{proposal_id}' cannot be approved from status "
+                    f"'{proposal.status.value}'."
+                ]
+            )
+
+        if not proposal.validation_passed or proposal.validation_errors:
+            raise ScheduleValidationError(
+                proposal.validation_errors
+                or [f"Proposal '{proposal_id}' has not passed deterministic validation."]
+            )
+
+        if proposal.solver_status not in _APPROVABLE_SOLVER_STATUSES:
+            raise ScheduleValidationError(
+                [
+                    f"Proposal '{proposal_id}' has non-feasible solver status "
+                    f"'{proposal.solver_status}' and cannot be committed."
+                ]
+            )
+
+        if proposal.base_revision != active_state.revision_number:
+            # Delegate to repository so proposal is marked STALE before raising StaleProposalError.
+            return self.repository.commit_proposal(proposal_id, actor=actor)
+
+        self._verify_stored_proposal_before_commit(proposal, active_state)
+
+        return self.repository.commit_proposal(proposal_id, actor=actor)
+
+    def _verify_stored_proposal_before_commit(
+        self,
+        proposal: ScheduleProposal,
+        active_state: ScheduleState,
+    ) -> None:
+        """Re-verify stored proposal integrity and constraints immediately prior to commit."""
+        expected_hash = compute_schedule_state_fingerprint(proposal.proposed_state)
+        if (
+            not proposal.validated_state_hash
+            or not proposal.validated_state_hash.strip()
+        ):
+            if proposal.operation in (
+                OperationType.ADD,
+                OperationType.UPDATE,
+                OperationType.REPAIR,
+            ):
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal.proposal_id}' lacks the required integrity fingerprint "
+                        "and must be recreated before it can be approved."
+                    ]
+                )
+        elif not verify_sha256_fingerprint(proposal.validated_state_hash, expected_hash):
+            raise ScheduleValidationError(
+                [
+                    f"Proposal '{proposal.proposal_id}' failed integrity check: "
+                    "stored proposed_state does not match the validated fingerprint."
+                ]
+            )
+
+        if proposal.operation == OperationType.ADD:
+            live_diff = compute_schedule_diff(active_state, proposal.proposed_state)
+            if (
+                live_diff.items != proposal.diffs
+                or live_diff.moved_activity_ids != proposal.moved_activity_ids
+            ):
+                raise ScheduleValidationError(
+                    ["Stored ADD proposal candidate state no longer matches its validated diff."]
+                )
+            live_validation = self.validator_fn(
+                baseline_state=active_state,
+                candidate_state=proposal.proposed_state,
+                operation=OperationType.ADD,
+                allow_move_others=False,
+            )
+            if not live_validation.passed or live_validation.errors:
+                raise ScheduleValidationError(
+                    live_validation.errors
+                    or ["Stored ADD proposal failed independent re-validation prior to commit."]
+                )
+        elif proposal.operation == OperationType.UPDATE:
+            # Identify the target by change_type rather than changed_fields: an UPDATE that only
+            # sets required_days/required_start_slots (transient hard solve-time constraints, not
+            # persisted Activity fields) legitimately produces an empty changed_fields list for
+            # the target even though its placement moved. compute_schedule_diff always classifies
+            # the explicit target_activity_id as "MODIFIED" regardless of changed_fields, and no
+            # other activity can be "MODIFIED" in a validation-passing UPDATE proposal (unrelated
+            # activity definition changes are already rejected before PENDING), so change_type
+            # reliably and uniquely identifies the target here.
+            target_candidates = [
+                item.activity_id for item in proposal.diffs if item.change_type == "MODIFIED"
+            ]
+            if len(target_candidates) != 1:
+                raise ScheduleValidationError(
+                    ["Stored UPDATE proposal diff metadata is missing or ambiguous."]
+                )
+            target_id = target_candidates[0]
+            allow_move_others = any(
+                item.activity_id != target_id
+                and (
+                    item.day_time_changed
+                    or item.primary_resource_changed
+                    or item.additional_resources_changed
+                )
+                for item in proposal.diffs
+            )
+            live_diff = compute_schedule_diff(
+                active_state,
+                proposal.proposed_state,
+                target_activity_id=target_id,
+            )
+            if (
+                live_diff.items != proposal.diffs
+                or live_diff.moved_activity_ids != proposal.moved_activity_ids
+            ):
+                raise ScheduleValidationError(
+                    ["Stored UPDATE proposal candidate state no longer matches its validated diff."]
+                )
+            live_validation = self.validator_fn(
+                baseline_state=active_state,
+                candidate_state=proposal.proposed_state,
+                operation=OperationType.UPDATE,
+                allow_move_others=allow_move_others,
+                target_activity_id=target_id,
+            )
+            if not live_validation.passed or live_validation.errors:
+                raise ScheduleValidationError(
+                    live_validation.errors
+                    or ["Stored UPDATE proposal failed independent re-validation prior to commit."]
+                )
+        elif proposal.operation == OperationType.REPAIR:
+            if proposal.repair_context is None:
+                raise ScheduleValidationError(
+                    [
+                        f"REPAIR proposal '{proposal.proposal_id}' is missing stored repair_context "
+                        "and must be recreated before approval."
+                    ]
+                )
+            if (
+                not proposal.validated_context_hash
+                or not proposal.validated_context_hash.strip()
+            ):
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal.proposal_id}' lacks the required repair-context "
+                        "integrity fingerprint and must be recreated before it can be approved."
+                    ]
+                )
+            expected_ctx_hash = compute_repair_context_fingerprint(proposal.repair_context)
+            if not verify_sha256_fingerprint(proposal.validated_context_hash, expected_ctx_hash):
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal.proposal_id}' failed repair-context integrity check: "
+                        "stored repair_context does not match the validated context fingerprint."
+                    ]
+                )
+            if sorted(proposal.affected_activity_ids) != sorted(
+                proposal.repair_context.resolved_affected_activity_ids
+            ):
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal.proposal_id}' failed repair-context integrity check: "
+                        "affected_activity_ids do not match repair_context."
+                    ]
+                )
+
+            ctx = proposal.repair_context
+            reconstructed_request = RepairScheduleRequest(
+                reason=ctx.reason,
+                unavailable_people=ctx.unavailable_people,
+                unavailable_resources=ctx.unavailable_resources,
+                unavailable_groups=ctx.unavailable_groups,
+                affected_activity_ids=ctx.explicit_affected_activity_ids,
+                allow_move_others=ctx.allow_move_others,
+            )
+            self._validate_repair_request(reconstructed_request, active_state)
+
+            expected_affected = (
+                detect_affected_activity_ids(active_state, reconstructed_request)
+                | set(ctx.explicit_affected_activity_ids)
+            )
+            if sorted(expected_affected) != sorted(ctx.resolved_affected_activity_ids):
+                raise ScheduleValidationError(
+                    [
+                        "Stored REPAIR affected_activity_ids no longer match reconstructed disruption impact."
+                    ]
+                )
+
+            live_diff = compute_schedule_diff(
+                active_state,
+                proposal.proposed_state,
+                affected_activity_ids=expected_affected,
+            )
+            if (
+                live_diff.items != proposal.diffs
+                or live_diff.moved_activity_ids != proposal.moved_activity_ids
+            ):
+                raise ScheduleValidationError(
+                    ["Stored REPAIR proposal candidate state no longer matches its validated diff."]
+                )
+
+            live_validation = self.validator_fn(
+                baseline_state=active_state,
+                candidate_state=proposal.proposed_state,
+                operation=OperationType.REPAIR,
+                allow_move_others=ctx.allow_move_others,
+                affected_activity_ids=expected_affected,
+                extra_unavailability=reconstructed_request,
+            )
+            if not live_validation.passed or live_validation.errors:
+                raise ScheduleValidationError(
+                    live_validation.errors
+                    or ["Stored REPAIR proposal failed independent re-validation prior to commit."]
+                )
+
+    def reject_proposal(self, proposal_id: str) -> ScheduleProposal:
+        """Reject a pending proposal without altering the active schedule or revision."""
+        return self.repository.reject_proposal(proposal_id)

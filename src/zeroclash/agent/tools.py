@@ -1,0 +1,1122 @@
+"""Approved tool schemas and safe manual tool execution for ZeroClash Gemini agent."""
+
+from collections.abc import Callable
+import copy
+from dataclasses import dataclass
+import hashlib
+import json
+import threading
+import time
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from zeroclash.agent.session import AgentSessionState
+from zeroclash.agent.trace import ToolExecutionRecord, sanitize_for_trace
+from zeroclash.config import AgentExecutionMode
+from zeroclash.domain.exceptions import (
+    ScheduleValidationError,
+    StaleProposalError,
+    ZeroClashError,
+)
+from zeroclash.domain.models import (
+    OperationType,
+    ProposalStatus,
+    ScheduleProposal,
+    ScheduleState,
+    TimeWindow,
+)
+from zeroclash.domain.requests import (
+    AddActivityRequest,
+    RepairScheduleRequest,
+    UpdateActivityRequest,
+)
+from zeroclash.services.diff import compute_schedule_diff, format_day_time, format_slot_time
+from zeroclash.services.scheduler_service import SchedulerService
+
+APPROVED_TOOL_NAMES: tuple[str, ...] = (
+    "get_schedule_overview",
+    "propose_add",
+    "propose_update",
+    "propose_repair",
+)
+
+FORBIDDEN_MUTATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "approve_proposal",
+        "reject_proposal",
+        "commit_proposal",
+        "update_active_schedule",
+    }
+)
+
+_MUTATING_TOOL_NAMES: frozenset[str] = frozenset(
+    {"propose_add", "propose_update", "propose_repair"}
+)
+
+
+class _GetScheduleOverviewArgs(BaseModel):
+    """Strict empty argument schema for read-only schedule overview."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _inline_json_schema_node(
+    node: Any,
+    defs: dict[str, Any],
+    *,
+    _is_properties_dict: bool = False,
+) -> Any:
+    """Resolve JSON Schema $ref nodes inline for Gemini Interactions function declarations.
+
+    Args:
+        node: A JSON Schema node (or list of nodes) to process.
+        defs: The top-level ``$defs`` mapping for resolving ``$ref`` pointers.
+        _is_properties_dict: When ``True`` the current *node* is the value of
+            a ``"properties"`` key — i.e. a dict mapping **property names** to
+            their sub-schemas.  In that context every key is a user-defined
+            field name and must be preserved; the metadata-stripping rules
+            (``title``, ``$defs``, ``additionalProperties``) must **not** apply
+            to property names, only to keys *inside* each property's schema.
+    """
+    if isinstance(node, list):
+        return [_inline_json_schema_node(item, defs) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    # --- When we are iterating a "properties" dict, every key is a field name.
+    # Recurse into each property schema without stripping any keys at this level.
+    if _is_properties_dict:
+        return {
+            key: _inline_json_schema_node(val, defs)
+            for key, val in node.items()
+        }
+
+    if "$ref" in node:
+        ref_path = str(node["$ref"])
+        ref_name = ref_path.rsplit("/", 1)[-1]
+        resolved = defs.get(ref_name, {})
+        merged = {**resolved, **{k: v for k, v in node.items() if k != "$ref"}}
+        return _inline_json_schema_node(merged, defs)
+
+    # Simplify nullable Pydantic anyOf: [{type: ...}, {type: "null"}] for cleaner model schemas.
+    if "anyOf" in node and isinstance(node["anyOf"], list):
+        non_null = [
+            _inline_json_schema_node(opt, defs)
+            for opt in node["anyOf"]
+            if not (isinstance(opt, dict) and opt.get("type") == "null")
+        ]
+        if len(non_null) == 1 and isinstance(non_null[0], dict):
+            extra_raw = {
+                k: v
+                for k, v in node.items()
+                if k not in ("anyOf", "default", "title", "$defs", "additionalProperties")
+            }
+            extra_cleaned = _inline_json_schema_node(extra_raw, defs)
+            merged_nullable = {**non_null[0], **extra_cleaned}
+            return _normalize_integer_bounds(merged_nullable)
+
+    cleaned: dict[str, Any] = {}
+    for key, val in node.items():
+        if key in ("$defs", "title", "additionalProperties"):
+            continue
+        if key == "properties":
+            # Recurse into the properties dict preserving all property names.
+            cleaned[key] = _inline_json_schema_node(val, defs, _is_properties_dict=True)
+        else:
+            cleaned[key] = _inline_json_schema_node(val, defs)
+    return _normalize_integer_bounds(cleaned)
+
+
+def _normalize_integer_bounds(schema_node: dict[str, Any]) -> dict[str, Any]:
+    """Convert integer exclusiveMinimum/exclusiveMaximum into inclusive minimum/maximum."""
+    if schema_node.get("type") != "integer":
+        return schema_node
+
+    normalized = dict(schema_node)
+    ex_min = normalized.pop("exclusiveMinimum", None)
+    if isinstance(ex_min, int) and not isinstance(ex_min, bool):
+        inclusive_min = ex_min + 1
+        existing_min = normalized.get("minimum")
+        if isinstance(existing_min, (int, float)) and not isinstance(existing_min, bool):
+            normalized["minimum"] = max(existing_min, inclusive_min)
+        else:
+            normalized["minimum"] = inclusive_min
+
+    ex_max = normalized.pop("exclusiveMaximum", None)
+    if isinstance(ex_max, int) and not isinstance(ex_max, bool):
+        inclusive_max = ex_max - 1
+        existing_max = normalized.get("maximum")
+        if isinstance(existing_max, (int, float)) and not isinstance(existing_max, bool):
+            normalized["maximum"] = min(existing_max, inclusive_max)
+        else:
+            normalized["maximum"] = inclusive_max
+
+    return normalized
+
+
+def validate_tool_parameter_schema(schema: Any, path: str = "parameters") -> list[str]:
+    """Recursively verify that a tool parameter schema is self-consistent for Gemini."""
+    errors: list[str] = []
+    if not isinstance(schema, dict):
+        return [f"{path}: schema node must be a JSON object, got {type(schema).__name__}."]
+
+    if "$ref" in schema or "$defs" in schema:
+        errors.append(f"{path}: unresolved '$ref' or '$defs' in schema.")
+
+    node_type = schema.get("type")
+    if node_type == "object" or "properties" in schema or "required" in schema:
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            errors.append(f"{path}: object schema must define a 'properties' dictionary.")
+            props = {}
+        required = schema.get("required")
+        if required is not None:
+            if not isinstance(required, list):
+                errors.append(f"{path}: 'required' must be a list of property names.")
+            else:
+                for field_name in required:
+                    if field_name not in props:
+                        errors.append(
+                            f"{path}: specifies required field '{field_name}' which is not defined in properties."
+                        )
+        for prop_name, prop_schema in props.items():
+            errors.extend(validate_tool_parameter_schema(prop_schema, f"{path}.{prop_name}"))
+
+    if "items" in schema:
+        errors.extend(validate_tool_parameter_schema(schema["items"], f"{path}[]"))
+
+    if "anyOf" in schema and isinstance(schema["anyOf"], list):
+        for idx, branch in enumerate(schema["anyOf"]):
+            errors.extend(validate_tool_parameter_schema(branch, f"{path}.anyOf[{idx}]"))
+
+    return errors
+
+
+def _build_tool_parameters(model_cls: type[BaseModel]) -> dict[str, Any]:
+    """Generate an Interactions-compatible JSON Schema parameters dict from Pydantic v2."""
+    raw = model_cls.model_json_schema()
+    defs = raw.get("$defs", {}) if isinstance(raw, dict) else {}
+    inlined = _inline_json_schema_node(raw, defs)
+    inlined.setdefault("type", "object")
+    inlined.setdefault("properties", {})
+    return inlined
+
+
+def build_tool_declarations() -> list[dict[str, Any]]:
+    """Build exact Gemini Interactions API function tool schemas for the 4 allowed capabilities."""
+    return [
+        {
+            "type": "function",
+            "name": "get_schedule_overview",
+            "description": (
+                "Read-only overview of the active schedule including revision_number, timezone, "
+                "student sections, faculty with availability windows, rooms/portable equipment "
+                "with capacities and operating hours, and all currently scheduled activities."
+            ),
+            "parameters": _build_tool_parameters(_GetScheduleOverviewArgs),
+        },
+        {
+            "type": "function",
+            "name": "propose_add",
+            "description": (
+                "Create a validated PENDING proposal to add a BRAND-NEW activity using OR-Tools "
+                "without moving any existing scheduled classes. Use this whenever the user asks to "
+                "add/create/schedule a new class, even if a similarly titled activity already exists "
+                "for that student group. If the title and group_id exactly match an existing "
+                "activity, this call fails with a clarification request instead of silently creating "
+                "a duplicate or modifying the existing one — never fall back to propose_update in "
+                "that case. Use required_days/required_start_slots ONLY for explicit mandatory "
+                "day/time wording (e.g. 'on Tuesday', 'must be Tuesday'); use preferred_days/"
+                "preferred_start_slots for soft preferences the solver may leave unsatisfied. "
+                "Resolves entities by exact IDs from get_schedule_overview. Does NOT commit or "
+                "approve the proposal, and never modifies an existing activity."
+            ),
+            "parameters": _build_tool_parameters(AddActivityRequest),
+        },
+        {
+            "type": "function",
+            "name": "propose_update",
+            "description": (
+                "Create a validated PENDING proposal to update an EXISTING scheduled activity "
+                "identified by its exact activity_id (title, instructor, student group, duration, "
+                "resource requirements, preferences, or allow_move_others permission). NEVER use "
+                "this to create a brand-new activity, even if a similarly titled activity already "
+                "exists — use propose_add for that instead. Use required_days/required_start_slots "
+                "ONLY for explicit mandatory day/time wording (e.g. 'on Tuesday', 'must be Tuesday'); "
+                "these are enforced as hard constraints the solver cannot satisfy by leaving the "
+                "activity unmoved. Use preferred_days/preferred_start_slots for soft preferences "
+                "that the solver may legitimately leave unsatisfied. Other activities remain locked "
+                "unless allow_move_others=True. Does NOT commit or approve the proposal."
+            ),
+            "parameters": _build_tool_parameters(UpdateActivityRequest),
+        },
+        {
+            "type": "function",
+            "name": "propose_repair",
+            "description": (
+                "Create a validated PENDING proposal to repair timetable disruptions when "
+                "faculty, rooms, equipment, or student sections become unavailable (or explicit "
+                "affected_activity_ids are provided). Keeps unaffected classes fixed unless "
+                "allow_move_others=True. Returns NO_CHANGES_NEEDED if nothing is affected. "
+                "Does NOT commit or approve the proposal."
+            ),
+            "parameters": _build_tool_parameters(RepairScheduleRequest),
+        },
+    ]
+
+
+def _format_windows(windows: list[TimeWindow]) -> list[dict[str, Any]]:
+    """Format TimeWindow objects into compact JSON-serializable dicts."""
+    return [
+        {
+            "day": win.day.value,
+            "start_slot": win.start_slot,
+            "end_slot": win.end_slot,
+            "time_range": f"{format_slot_time(win.start_slot)}-{format_slot_time(win.end_slot)}",
+        }
+        for win in windows
+    ]
+
+
+@dataclass
+class ToolInvocationOutcome:
+    """Internal wrapper carrying serialized payload, created/committed proposal (if any), and trace record."""
+
+    payload: dict[str, Any]
+    record: ToolExecutionRecord
+    created_proposal: ScheduleProposal | None = None
+    committed_proposal: ScheduleProposal | None = None
+
+
+def _canonical_mutation_fingerprint(tool_name: str, validated_args: BaseModel) -> str:
+    """Return a deterministic SHA-256 fingerprint for a mutating tool name + validated arguments."""
+    canonical = json.dumps(
+        {"tool": tool_name, "args": validated_args.model_dump(mode="json")},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _find_displaced_unrelated_activity_ids(
+    baseline_state: ScheduleState,
+    proposal: ScheduleProposal,
+    validated_args: BaseModel,
+) -> list[str]:
+    """Independently compute which unrelated/unaffected existing activities moved in candidate state."""
+    if proposal.operation == OperationType.ADD:
+        diff = compute_schedule_diff(baseline_state, proposal.proposed_state)
+        return sorted(
+            {
+                item.activity_id
+                for item in diff.items
+                if item.change_type in ("MOVED", "REMOVED")
+            }
+            | set(diff.moved_activity_ids)
+        )
+
+    if proposal.operation == OperationType.UPDATE:
+        target_id = getattr(validated_args, "activity_id", None)
+        diff = compute_schedule_diff(
+            baseline_state,
+            proposal.proposed_state,
+            target_activity_id=target_id,
+        )
+        return sorted(
+            {
+                item.activity_id
+                for item in diff.items
+                if item.activity_id != target_id
+                and (
+                    item.change_type in ("MOVED", "REMOVED")
+                    or item.day_time_changed
+                    or item.primary_resource_changed
+                    or item.additional_resources_changed
+                )
+            }
+        )
+
+    # OperationType.REPAIR
+    affected_ids = set(proposal.affected_activity_ids)
+    diff = compute_schedule_diff(
+        baseline_state,
+        proposal.proposed_state,
+        affected_activity_ids=affected_ids,
+    )
+    return sorted(
+        {
+            item.activity_id
+            for item in diff.items
+            if item.activity_id not in affected_ids
+            and (
+                item.change_type in ("MOVED", "REMOVED")
+                or item.day_time_changed
+                or item.primary_resource_changed
+                or item.additional_resources_changed
+            )
+        }
+    )
+
+
+class AgentToolExecutor:
+    """Safe explicit-allowlist executor connecting Gemini function calls to SchedulerService."""
+
+    def __init__(
+        self,
+        scheduler_service: SchedulerService,
+        *,
+        execution_mode: AgentExecutionMode = "autonomous",
+        max_mutations_per_turn: int = 4,
+    ) -> None:
+        if max_mutations_per_turn < 1:
+            raise ValueError("max_mutations_per_turn must be at least 1.")
+        self.scheduler_service = scheduler_service
+        self.default_execution_mode: AgentExecutionMode = execution_mode
+        self.max_mutations_per_turn = max_mutations_per_turn
+
+        self._execution_mode: AgentExecutionMode = execution_mode
+        self._allow_move_others_authorized: bool = False
+        self._session: AgentSessionState | None = None
+        self._created_proposal_in_turn: ScheduleProposal | None = None
+        self._pending_approval_proposal_in_turn: ScheduleProposal | None = None
+        self._mutation_count_in_turn: int = 0
+        self._turn_executed_calls: dict[str, dict[str, Any]] = {}
+        self._turn_mutation_cache: dict[str, dict[str, Any]] = {}
+        self._mutation_lock = threading.Lock()
+        self._handlers: dict[str, tuple[type[BaseModel], Callable[[Any], dict[str, Any]]]] = {
+            "get_schedule_overview": (_GetScheduleOverviewArgs, self._handle_get_schedule_overview),
+            "propose_add": (AddActivityRequest, self._handle_propose_add),
+            "propose_update": (UpdateActivityRequest, self._handle_propose_update),
+            "propose_repair": (RepairScheduleRequest, self._handle_propose_repair),
+        }
+
+    def start_new_turn(
+        self,
+        *,
+        execution_mode: AgentExecutionMode | None = None,
+        allow_move_others_authorized: bool = False,
+        session: AgentSessionState | None = None,
+    ) -> None:
+        """Reset per-turn mutation, pending-approval, and idempotency guards for a user turn."""
+        self._execution_mode = execution_mode or self.default_execution_mode
+        self._allow_move_others_authorized = bool(allow_move_others_authorized)
+        self._session = session
+        self._created_proposal_in_turn = None
+        self._pending_approval_proposal_in_turn = None
+        self._mutation_count_in_turn = 0
+        self._turn_executed_calls = {}
+        self._turn_mutation_cache = {}
+
+    @property
+    def created_proposal_in_turn(self) -> ScheduleProposal | None:
+        """Return the latest proposal created during the current user turn, if any."""
+        return self._created_proposal_in_turn
+
+    @property
+    def execution_mode(self) -> AgentExecutionMode:
+        """Return the active execution mode for the current turn."""
+        return self._execution_mode
+
+    @property
+    def mutation_count_in_turn(self) -> int:
+        """Return the number of successful mutations executed in the current turn."""
+        return self._mutation_count_in_turn
+
+    def _validate_tool_args(
+        self,
+        model_cls: type[BaseModel],
+        raw_arguments: Any,
+    ) -> BaseModel:
+        """Confirm raw arguments form a JSON object without unexpected keys, then validate."""
+        if not isinstance(raw_arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object.")
+
+        allowed_fields = set(model_cls.model_fields.keys())
+        unexpected = sorted(set(raw_arguments.keys()) - allowed_fields)
+        if unexpected:
+            raise ValueError(
+                f"Unexpected argument(s) not allowed by {model_cls.__name__}: {unexpected}."
+            )
+
+        return model_cls.model_validate(raw_arguments)
+
+    def _get_cached_call_payload(self, call_id: str) -> dict[str, Any] | None:
+        """Look up previously executed tool result by call_id in session or current turn."""
+        if call_id and self._session is not None:
+            cached = self._session.get_executed_tool_result(call_id)
+            if cached is not None:
+                return cached
+        if call_id and call_id in self._turn_executed_calls:
+            return copy.deepcopy(self._turn_executed_calls[call_id])
+        return None
+
+    def _record_executed_call_payload(self, call_id: str, payload: dict[str, Any]) -> None:
+        """Record tool result by call_id in both turn cache and session state."""
+        if not call_id:
+            return
+        self._turn_executed_calls[call_id] = copy.deepcopy(payload)
+        if self._session is not None:
+            self._session.record_executed_tool_result(call_id, payload)
+
+    def _build_record(
+        self,
+        *,
+        call_id: str,
+        tool_name: str,
+        arguments_summary: dict[str, Any],
+        started: float,
+        payload: dict[str, Any],
+        idempotent_replay: bool = False,
+    ) -> ToolExecutionRecord:
+        return ToolExecutionRecord(
+            call_id=call_id,
+            tool_name=tool_name,
+            arguments_summary=arguments_summary,
+            succeeded=bool(payload.get("ok", True)),
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            result_summary=self._compact_trace_summary(tool_name, payload),
+            proposal_id=payload.get("proposal_id"),
+            proposal_status=payload.get("proposal_status"),
+            committed=bool(payload.get("committed", False)),
+            committed_revision=payload.get("committed_revision"),
+            requires_human_approval=bool(payload.get("requires_human_approval", False)),
+            idempotent_replay=idempotent_replay,
+            solver_status=payload.get("solver_status"),
+            validation_passed=payload.get("validation_passed"),
+            error=payload.get("error"),
+        )
+
+    def execute_tool(
+        self,
+        tool_name: str,
+        raw_arguments: Any,
+        *,
+        call_id: str,
+    ) -> ToolInvocationOutcome:
+        """Validate and execute one allowlisted tool call cleanly without throwing raw exceptions."""
+        started = time.perf_counter()
+
+        # 1. Session/turn call_id idempotency: never re-run a call_id that already executed.
+        cached_payload = self._get_cached_call_payload(call_id)
+        if cached_payload is not None:
+            replay_payload = {**cached_payload, "idempotent_replay": True}
+            arg_summary = sanitize_for_trace(
+                raw_arguments if isinstance(raw_arguments, dict) else {"raw": raw_arguments}
+            )
+            record = self._build_record(
+                call_id=call_id,
+                tool_name=tool_name,
+                arguments_summary=arg_summary,
+                started=started,
+                payload=replay_payload,
+                idempotent_replay=True,
+            )
+            return ToolInvocationOutcome(payload=replay_payload, record=record)
+
+        if tool_name in FORBIDDEN_MUTATION_TOOL_NAMES or tool_name not in self._handlers:
+            error_msg = (
+                f"Tool '{tool_name}' is not permitted or does not exist. "
+                f"Allowed tools: {list(APPROVED_TOOL_NAMES)}."
+            )
+            payload = {
+                "ok": False,
+                "proposal_created": False,
+                "committed": False,
+                "error_type": "UnknownOrForbiddenToolError",
+                "error": error_msg,
+            }
+            self._record_executed_call_payload(call_id, payload)
+            record = self._build_record(
+                call_id=call_id,
+                tool_name=tool_name,
+                arguments_summary=sanitize_for_trace(
+                    raw_arguments if isinstance(raw_arguments, dict) else {"raw": raw_arguments}
+                ),
+                started=started,
+                payload=payload,
+            )
+            return ToolInvocationOutcome(payload=payload, record=record)
+
+        model_cls, handler = self._handlers[tool_name]
+
+        try:
+            validated_args = self._validate_tool_args(model_cls, raw_arguments)
+        except (ValidationError, ValueError, TypeError) as exc:
+            error_msg = f"Invalid arguments for '{tool_name}': {exc}"
+            payload = {
+                "ok": False,
+                "proposal_created": False,
+                "committed": False,
+                "error_type": "ValidationError",
+                "error": error_msg,
+            }
+            self._record_executed_call_payload(call_id, payload)
+            record = self._build_record(
+                call_id=call_id,
+                tool_name=tool_name,
+                arguments_summary=sanitize_for_trace(
+                    raw_arguments if isinstance(raw_arguments, dict) else {"raw": raw_arguments}
+                ),
+                started=started,
+                payload=payload,
+            )
+            return ToolInvocationOutcome(payload=payload, record=record)
+
+        is_mutating = tool_name in _MUTATING_TOOL_NAMES
+        if not is_mutating:
+            return self._execute_non_mutating(
+                tool_name=tool_name,
+                handler=handler,
+                validated_args=validated_args,
+                call_id=call_id,
+                started=started,
+            )
+
+        # Serialize all mutating operations to prevent concurrent solves against the same revision.
+        with self._mutation_lock:
+            mutation_fp = _canonical_mutation_fingerprint(tool_name, validated_args)
+            if mutation_fp in self._turn_mutation_cache:
+                replay_payload = {
+                    **copy.deepcopy(self._turn_mutation_cache[mutation_fp]),
+                    "idempotent_replay": True,
+                }
+                self._record_executed_call_payload(call_id, replay_payload)
+                record = self._build_record(
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments_summary=sanitize_for_trace(validated_args),
+                    started=started,
+                    payload=replay_payload,
+                    idempotent_replay=True,
+                )
+                return ToolInvocationOutcome(payload=replay_payload, record=record)
+
+            # In approval mode (or after an autonomous step paused for human approval),
+            # prevent creating a second PENDING proposal on top of an uncommitted one.
+            if self._pending_approval_proposal_in_turn is not None:
+                existing_id = self._pending_approval_proposal_in_turn.proposal_id
+                error_msg = (
+                    f"A pending proposal ('{existing_id}') has already been created in this turn. "
+                    "The user must review, approve, or reject that proposal before creating another."
+                )
+                payload = {
+                    "ok": False,
+                    "proposal_created": False,
+                    "committed": False,
+                    "existing_proposal_id": existing_id,
+                    "error_type": "DuplicateProposalError",
+                    "error": error_msg,
+                }
+                self._record_executed_call_payload(call_id, payload)
+                record = self._build_record(
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments_summary=sanitize_for_trace(validated_args),
+                    started=started,
+                    payload=payload,
+                )
+                return ToolInvocationOutcome(payload=payload, record=record)
+
+            if self._mutation_count_in_turn >= self.max_mutations_per_turn:
+                error_msg = (
+                    f"Reached the maximum limit of {self.max_mutations_per_turn} "
+                    "scheduling mutations in a single turn."
+                )
+                payload = {
+                    "ok": False,
+                    "proposal_created": False,
+                    "committed": False,
+                    "error_type": "MutationLimitExceededError",
+                    "error": error_msg,
+                }
+                self._record_executed_call_payload(call_id, payload)
+                record = self._build_record(
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments_summary=sanitize_for_trace(validated_args),
+                    started=started,
+                    payload=payload,
+                )
+                return ToolInvocationOutcome(payload=payload, record=record)
+
+            return self._execute_mutating(
+                tool_name=tool_name,
+                handler=handler,
+                validated_args=validated_args,
+                mutation_fp=mutation_fp,
+                call_id=call_id,
+                started=started,
+            )
+
+    def _execute_non_mutating(
+        self,
+        *,
+        tool_name: str,
+        handler: Callable[[Any], dict[str, Any]],
+        validated_args: BaseModel,
+        call_id: str,
+        started: float,
+    ) -> ToolInvocationOutcome:
+        try:
+            raw_result = handler(validated_args)
+        except ZeroClashError as exc:
+            error_msg = str(exc)
+            payload = {
+                "ok": False,
+                "proposal_created": False,
+                "committed": False,
+                "error_type": type(exc).__name__,
+                "error": error_msg,
+            }
+            self._record_executed_call_payload(call_id, payload)
+            return ToolInvocationOutcome(
+                payload=payload,
+                record=self._build_record(
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments_summary=sanitize_for_trace(validated_args),
+                    started=started,
+                    payload=payload,
+                ),
+            )
+        except Exception as exc:
+            error_msg = f"Tool '{tool_name}' failed unexpectedly: {exc}"
+            payload = {
+                "ok": False,
+                "proposal_created": False,
+                "committed": False,
+                "error_type": type(exc).__name__,
+                "error": error_msg,
+            }
+            self._record_executed_call_payload(call_id, payload)
+            return ToolInvocationOutcome(
+                payload=payload,
+                record=self._build_record(
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments_summary=sanitize_for_trace(validated_args),
+                    started=started,
+                    payload=payload,
+                ),
+            )
+
+        json_payload = sanitize_for_trace(raw_result)
+        self._record_executed_call_payload(call_id, json_payload)
+        return ToolInvocationOutcome(
+            payload=json_payload,
+            record=self._build_record(
+                call_id=call_id,
+                tool_name=tool_name,
+                arguments_summary=sanitize_for_trace(validated_args),
+                started=started,
+                payload=json_payload,
+            ),
+        )
+
+    def _execute_mutating(
+        self,
+        *,
+        tool_name: str,
+        handler: Callable[[Any], dict[str, Any]],
+        validated_args: BaseModel,
+        mutation_fp: str,
+        call_id: str,
+        started: float,
+    ) -> ToolInvocationOutcome:
+        try:
+            baseline_before = self.scheduler_service.repository.get_active_schedule()
+            raw_result = handler(validated_args)
+        except ZeroClashError as exc:
+            error_msg = str(exc)
+            payload = {
+                "ok": False,
+                "proposal_created": False,
+                "committed": False,
+                "error_type": type(exc).__name__,
+                "error": error_msg,
+            }
+            self._record_executed_call_payload(call_id, payload)
+            return ToolInvocationOutcome(
+                payload=payload,
+                record=self._build_record(
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments_summary=sanitize_for_trace(validated_args),
+                    started=started,
+                    payload=payload,
+                ),
+            )
+        except Exception as exc:
+            error_msg = f"Tool '{tool_name}' failed unexpectedly: {exc}"
+            payload = {
+                "ok": False,
+                "proposal_created": False,
+                "committed": False,
+                "error_type": type(exc).__name__,
+                "error": error_msg,
+            }
+            self._record_executed_call_payload(call_id, payload)
+            return ToolInvocationOutcome(
+                payload=payload,
+                record=self._build_record(
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    arguments_summary=sanitize_for_trace(validated_args),
+                    started=started,
+                    payload=payload,
+                ),
+            )
+
+        proposal_obj: ScheduleProposal | None = raw_result.pop("_proposal_obj", None)
+        raw_result["execution_mode"] = self._execution_mode
+        raw_result["committed"] = False
+        raw_result["committed_revision"] = None
+        raw_result["requires_human_approval"] = False
+
+        created_proposal_out: ScheduleProposal | None = None
+        committed_proposal_out: ScheduleProposal | None = None
+
+        if proposal_obj is not None and proposal_obj.status == ProposalStatus.PENDING:
+            self._created_proposal_in_turn = proposal_obj
+            created_proposal_out = proposal_obj
+
+            if self._execution_mode == "approval":
+                self._pending_approval_proposal_in_turn = proposal_obj
+                self._mutation_count_in_turn += 1
+                raw_result["requires_human_approval"] = True
+                json_payload = sanitize_for_trace(raw_result)
+                self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
+                self._record_executed_call_payload(call_id, json_payload)
+                return ToolInvocationOutcome(
+                    payload=json_payload,
+                    record=self._build_record(
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        arguments_summary=sanitize_for_trace(validated_args),
+                        started=started,
+                        payload=json_payload,
+                    ),
+                    created_proposal=created_proposal_out,
+                )
+
+            # Autonomous mode: independently inspect diff for unauthorized displacement before commit.
+            displaced_ids = _find_displaced_unrelated_activity_ids(
+                baseline_before,
+                proposal_obj,
+                validated_args,
+            )
+            if displaced_ids and not self._allow_move_others_authorized:
+                self._pending_approval_proposal_in_turn = proposal_obj
+                self._mutation_count_in_turn += 1
+                raw_result["committed"] = False
+                raw_result["requires_human_approval"] = True
+                raw_result["authorization_required"] = "allow_move_others_authorized"
+                raw_result["displaced_unrelated_activity_ids"] = displaced_ids
+                raw_result["explanation"] = (
+                    f"{proposal_obj.summary} Proposal '{proposal_obj.proposal_id}' was kept as "
+                    "PENDING for explicit human approval because it moves unrelated/unaffected "
+                    f"activity(s) {displaced_ids} without autonomous movement authorization."
+                )
+                json_payload = sanitize_for_trace(raw_result)
+                self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
+                self._record_executed_call_payload(call_id, json_payload)
+                return ToolInvocationOutcome(
+                    payload=json_payload,
+                    record=self._build_record(
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        arguments_summary=sanitize_for_trace(validated_args),
+                        started=started,
+                        payload=json_payload,
+                    ),
+                    created_proposal=created_proposal_out,
+                )
+
+            # All checks passed: commit strictly through SchedulerService.approve_proposal().
+            try:
+                committed_state = self.scheduler_service.approve_proposal(
+                    proposal_obj.proposal_id,
+                    actor="autonomous_agent",
+                )
+                committed_prop = self.scheduler_service.repository.get_proposal(
+                    proposal_obj.proposal_id
+                )
+                self._created_proposal_in_turn = committed_prop
+                created_proposal_out = committed_prop
+                committed_proposal_out = committed_prop
+                self._mutation_count_in_turn += 1
+                raw_result["ok"] = True
+                raw_result["committed"] = True
+                raw_result["requires_human_approval"] = False
+                raw_result["proposal_status"] = committed_prop.status.value
+                raw_result["committed_revision"] = committed_state.revision_number
+                json_payload = sanitize_for_trace(raw_result)
+                self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
+                self._record_executed_call_payload(call_id, json_payload)
+                return ToolInvocationOutcome(
+                    payload=json_payload,
+                    record=self._build_record(
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        arguments_summary=sanitize_for_trace(validated_args),
+                        started=started,
+                        payload=json_payload,
+                    ),
+                    created_proposal=created_proposal_out,
+                    committed_proposal=committed_proposal_out,
+                )
+            except (StaleProposalError, ScheduleValidationError, ZeroClashError) as exc:
+                err_msg = str(exc)
+                try:
+                    latest_prop = self.scheduler_service.repository.get_proposal(
+                        proposal_obj.proposal_id
+                    )
+                    created_proposal_out = latest_prop
+                    raw_result["proposal_status"] = latest_prop.status.value
+                except Exception:
+                    pass
+                raw_result["ok"] = False
+                raw_result["committed"] = False
+                raw_result["error_type"] = type(exc).__name__
+                raw_result["error"] = err_msg
+                raw_result["commit_error"] = err_msg
+                json_payload = sanitize_for_trace(raw_result)
+                self._record_executed_call_payload(call_id, json_payload)
+                return ToolInvocationOutcome(
+                    payload=json_payload,
+                    record=self._build_record(
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        arguments_summary=sanitize_for_trace(validated_args),
+                        started=started,
+                        payload=json_payload,
+                    ),
+                    created_proposal=created_proposal_out,
+                )
+
+        json_payload = sanitize_for_trace(raw_result)
+        self._record_executed_call_payload(call_id, json_payload)
+        return ToolInvocationOutcome(
+            payload=json_payload,
+            record=self._build_record(
+                call_id=call_id,
+                tool_name=tool_name,
+                arguments_summary=sanitize_for_trace(validated_args),
+                started=started,
+                payload=json_payload,
+            ),
+            created_proposal=created_proposal_out,
+        )
+
+    def _compact_trace_summary(self, tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Extract a compact safe trace summary (omitting oversized overview listings)."""
+        if tool_name == "get_schedule_overview":
+            return {
+                "ok": True,
+                "revision_number": payload.get("revision_number"),
+                "timezone": payload.get("timezone"),
+                "activity_count": len(payload.get("activities", [])),
+                "faculty_count": len(payload.get("people", [])),
+                "group_count": len(payload.get("groups", [])),
+                "resource_count": len(payload.get("resources", [])),
+            }
+        return payload
+
+    def _handle_get_schedule_overview(self, _args: _GetScheduleOverviewArgs) -> dict[str, Any]:
+        """Return read-only snapshot of entities, constraints, and active assignments."""
+        state = self.scheduler_service.repository.get_active_schedule()
+        people_by_id = {p.id: p for p in state.people}
+        groups_by_id = {g.id: g for g in state.groups}
+        resources_by_id = {r.id: r for r in state.resources}
+        assign_by_act = {a.activity_id: a for a in state.assignments}
+
+        activities_out: list[dict[str, Any]] = []
+        for act in state.activities:
+            assign = assign_by_act.get(act.id)
+            person = people_by_id.get(act.person_id)
+            group = groups_by_id.get(act.group_id)
+            prim_res = resources_by_id.get(assign.resource_id) if assign else None
+            add_names = (
+                [
+                    resources_by_id[rid].name if rid in resources_by_id else rid
+                    for rid in assign.additional_resource_ids
+                ]
+                if assign
+                else []
+            )
+            activities_out.append(
+                {
+                    "activity_id": act.id,
+                    "title": act.title,
+                    "person_id": act.person_id,
+                    "person_name": person.name if person else act.person_id,
+                    "group_id": act.group_id,
+                    "group_name": group.name if group else act.group_id,
+                    "duration_slots": act.duration_slots,
+                    "duration_minutes": act.duration_slots * 30,
+                    "required_resource_type": act.required_resource_type.value,
+                    "additional_resource_types": [
+                        rt.value for rt in act.additional_resource_types
+                    ],
+                    "day": assign.day.value if assign else None,
+                    "start_slot": assign.start_slot if assign else None,
+                    "end_slot": assign.end_slot if assign else None,
+                    "time_range": (
+                        format_day_time(assign.day, assign.start_slot, assign.end_slot)
+                        if assign
+                        else "Unassigned"
+                    ),
+                    "resource_id": assign.resource_id if assign else None,
+                    "resource_name": prim_res.name if prim_res else None,
+                    "additional_resource_ids": list(assign.additional_resource_ids) if assign else [],
+                    "additional_resource_names": add_names,
+                    "preferred_days": [d.value for d in act.preferred_days],
+                    "preferred_start_slots": list(act.preferred_start_slots),
+                    "preferred_resource_ids": list(act.preferred_resource_ids),
+                    "preferred_additional_resource_ids": list(
+                        act.preferred_additional_resource_ids
+                    ),
+                }
+            )
+
+        return {
+            "ok": True,
+            "revision_number": state.revision_number,
+            "timezone": state.timezone,
+            "slot_legend": {
+                "slots_per_day": 20,
+                "slot_duration_minutes": 30,
+                "operating_hours": "08:00-18:00 (slot 0=08:00, slot 10=13:00, slot 20=18:00)",
+                "friday_jummah_break": "FRI slots [10, 11, 12] (13:00-14:30) blocked",
+            },
+            "people": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "role": p.role,
+                    "preferred_days": [d.value for d in p.preferred_days],
+                    "availability": _format_windows(p.availability),
+                }
+                for p in state.people
+            ],
+            "groups": [
+                {
+                    "id": g.id,
+                    "name": g.name,
+                    "size": g.size,
+                    "availability": _format_windows(g.availability),
+                }
+                for g in state.groups
+            ],
+            "resources": [
+                {
+                    "id": r.id,
+                    "name": r.name,
+                    "resource_type": r.resource_type.value,
+                    "capacity": r.capacity,
+                    "operating_hours": _format_windows(r.operating_hours),
+                }
+                for r in state.resources
+            ],
+            "activities": activities_out,
+        }
+
+    def _handle_propose_add(self, request: AddActivityRequest) -> dict[str, Any]:
+        """Execute SchedulerService.propose_add and format a compact proposal summary."""
+        proposal = self.scheduler_service.propose_add(request)
+        is_pending = proposal.status == ProposalStatus.PENDING
+        added_items = [d for d in proposal.diffs if d.change_type == "ADDED"]
+        return {
+            "ok": is_pending,
+            "proposal_created": is_pending,
+            "proposal_id": proposal.proposal_id if is_pending else None,
+            "proposal_status": proposal.status.value,
+            "solver_status": proposal.solver_status,
+            "validation_passed": proposal.validation_passed,
+            "validation_errors": list(proposal.validation_errors),
+            "base_revision": proposal.base_revision,
+            "activities_added": len(added_items),
+            "moved_existing_count": proposal.moved_existing_count,
+            "moved_activity_ids": list(proposal.moved_activity_ids),
+            "diff_summary": [d.summary for d in added_items],
+            "explanation": proposal.summary,
+            "_proposal_obj": proposal,
+        }
+
+    def _handle_propose_update(self, request: UpdateActivityRequest) -> dict[str, Any]:
+        """Execute SchedulerService.propose_update and format a compact proposal summary."""
+        proposal = self.scheduler_service.propose_update(request)
+        is_pending = proposal.status == ProposalStatus.PENDING
+        target_diff = next(
+            (d for d in proposal.diffs if d.activity_id == request.activity_id), None
+        )
+        return {
+            "ok": is_pending,
+            "proposal_created": is_pending,
+            "proposal_id": proposal.proposal_id if is_pending else None,
+            "proposal_status": proposal.status.value,
+            "solver_status": proposal.solver_status,
+            "validation_passed": proposal.validation_passed,
+            "validation_errors": list(proposal.validation_errors),
+            "base_revision": proposal.base_revision,
+            "updated_activity": {
+                "activity_id": request.activity_id,
+                "title": target_diff.title if target_diff else None,
+            },
+            "changed_fields": list(target_diff.changed_fields) if target_diff else [],
+            "scheduling_changes": {
+                "day_time_changed": target_diff.day_time_changed if target_diff else False,
+                "primary_resource_changed": (
+                    target_diff.primary_resource_changed if target_diff else False
+                ),
+                "additional_resources_changed": (
+                    target_diff.additional_resources_changed if target_diff else False
+                ),
+                "new_day_time": target_diff.day_time if target_diff else None,
+                "new_primary_resource": (
+                    target_diff.primary_resource_name if target_diff else None
+                ),
+                "new_additional_resources": (
+                    list(target_diff.additional_resource_names) if target_diff else []
+                ),
+            },
+            "moved_unrelated_activity_ids": list(proposal.moved_activity_ids),
+            "moved_unrelated_count": proposal.moved_non_target_count,
+            "diff_summary": [
+                d.summary for d in proposal.diffs if d.change_type != "UNCHANGED"
+            ],
+            "explanation": proposal.summary,
+            "_proposal_obj": proposal,
+        }
+
+    def _handle_propose_repair(self, request: RepairScheduleRequest) -> dict[str, Any]:
+        """Execute SchedulerService.propose_repair and format a compact proposal summary."""
+        proposal = self.scheduler_service.propose_repair(request)
+        is_pending = proposal.status == ProposalStatus.PENDING
+        is_no_changes = proposal.solver_status == "NO_CHANGES_NEEDED"
+        unchanged_ids = [
+            d.activity_id for d in proposal.diffs if d.change_type == "UNCHANGED"
+        ]
+        return {
+            "ok": is_pending or is_no_changes,
+            "proposal_created": is_pending,
+            "proposal_id": proposal.proposal_id if is_pending else None,
+            "proposal_status": proposal.status.value,
+            "solver_status": proposal.solver_status,
+            "validation_passed": proposal.validation_passed,
+            "validation_errors": list(proposal.validation_errors),
+            "base_revision": proposal.base_revision,
+            "detected_affected_activity_ids": list(proposal.affected_activity_ids),
+            "moved_affected_activity_ids": list(proposal.moved_affected_activity_ids),
+            "moved_unaffected_activity_ids": list(proposal.moved_unaffected_activity_ids),
+            "unchanged_activity_ids": unchanged_ids,
+            "moved_existing_count": proposal.moved_existing_count,
+            "moved_unaffected_count": proposal.moved_unaffected_count,
+            "diff_summary": [
+                d.summary for d in proposal.diffs if d.change_type != "UNCHANGED"
+            ],
+            "explanation": proposal.summary,
+            "_proposal_obj": proposal,
+        }

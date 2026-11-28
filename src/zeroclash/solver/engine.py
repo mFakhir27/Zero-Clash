@@ -1,0 +1,876 @@
+"""Two-stage lexicographic OR-Tools CP-SAT scheduling engine.
+
+Completely independent of Streamlit, Gemini, and Firestore.
+"""
+
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+import time
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ortools.sat.python import cp_model
+
+from zeroclash.domain.disruption import (
+    detect_affected_activity_ids,
+    expand_windows,
+    has_unavailability_entries,
+    parse_extra_unavailability,
+)
+from zeroclash.domain.exceptions import EntityNotFoundError, ScheduleValidationError
+from zeroclash.domain.models import (
+    DAY_ORDER,
+    DEFAULT_INSTITUTION_TIMEZONE,
+    JUMMA_BREAK_DAY,
+    JUMMA_BREAK_SLOTS,
+    SLOTS_PER_DAY,
+    Activity,
+    Assignment,
+    DayOfWeek,
+    Group,
+    OperationType,
+    Person,
+    Resource,
+    ScheduleState,
+    is_additional_resource_compatible,
+    is_primary_resource_compatible,
+)
+from zeroclash.domain.requests import RepairScheduleRequest
+from zeroclash.solver.status import (
+    SolverOutcomeStatus,
+    SolverResult,
+    describe_solver_status,
+    map_ortools_status,
+)
+
+DAY_TO_INDEX: dict[DayOfWeek, int] = {day: idx for idx, day in enumerate(DAY_ORDER)}
+SLOT_STRIDE = 24  # Padded daily stride prevents cross-day interval overlap.
+
+# Stage 2 preference weights (used only after Stage 1 fixes minimum disruption).
+WEIGHT_ACTIVITY_DAY_PREF = 10
+WEIGHT_PERSON_DAY_PREF = 5
+WEIGHT_ACTIVITY_START_PREF = 10
+WEIGHT_PERSON_WINDOW_PREF = 6
+WEIGHT_PREFERRED_PRIMARY_RESOURCE = 12
+WEIGHT_PREFERRED_ADDITIONAL_RESOURCE = 12
+WEIGHT_TARGET_STABILITY = 1
+
+
+@dataclass
+class _ActivityVars:
+    activity: Activity
+    day_var: cp_model.IntVar
+    start_var: cp_model.IntVar
+    primary_bools: dict[str, cp_model.IntVar]
+    additional_bools: list[dict[str, cp_model.IntVar]]
+    valid_day_start_pairs: list[tuple[int, int]]
+    time_pref_table: list[tuple[int, int, int]]
+
+
+@dataclass
+class _BuiltModel:
+    model: cp_model.CpModel
+    activity_vars: dict[str, _ActivityVars]
+    moved_vars: dict[str, cp_model.IntVar]
+    time_pref_vars: dict[str, cp_model.IntVar]
+    resource_pref_terms: list[cp_model.IntVar]
+    target_stability_term: cp_model.IntVar | None = None
+
+
+def _validate_timezone_state(state: ScheduleState) -> None:
+    """Verify institutional timezone matches Asia/Karachi and loads cleanly via ZoneInfo."""
+    if state.timezone != DEFAULT_INSTITUTION_TIMEZONE:
+        raise ScheduleValidationError(
+            [
+                f"Institution timezone must be '{DEFAULT_INSTITUTION_TIMEZONE}', "
+                f"got '{state.timezone}'."
+            ]
+        )
+    try:
+        ZoneInfo(state.timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ScheduleValidationError(
+            [f"Unknown IANA timezone identifier '{state.timezone}'."]
+        ) from exc
+
+
+def _resolve_operation_policy(
+    state: ScheduleState,
+    operation: OperationType | None,
+    locked_activity_ids: set[str] | Iterable[str] | None,
+    target_activity_id: str | None,
+    affected_activity_ids: set[str] | Iterable[str] | None,
+    allow_move_others: bool,
+    extra_unavailability: RepairScheduleRequest | Mapping[str, Any] | None,
+    baseline_map: dict[str, Assignment],
+) -> tuple[set[str], set[str], set[str], SolverResult | None]:
+    """Resolve locked IDs, disruption-tracked IDs, affected IDs, or early NO_CHANGES_NEEDED."""
+    activities_by_id = {a.id: a for a in state.activities}
+
+    if operation is None:
+        locked = set(locked_activity_ids or ())
+        return locked, set(baseline_map.keys()), set(), None
+
+    if operation == OperationType.ADD:
+        # ADD never moves any pre-existing scheduled activity regardless of allow_move_others.
+        return set(baseline_map.keys()), set(baseline_map.keys()), set(), None
+
+    if operation == OperationType.UPDATE:
+        if not target_activity_id or target_activity_id not in activities_by_id:
+            raise EntityNotFoundError("activity", str(target_activity_id))
+        locked = set() if allow_move_others else (set(baseline_map.keys()) - {target_activity_id})
+        # Exclude target activity from Stage 1 move count so target updates/preferences take effect.
+        tracked = set(baseline_map.keys()) - {target_activity_id}
+        return locked, tracked, {target_activity_id}, None
+
+    # OperationType.REPAIR
+    blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
+        extra_unavailability
+    )
+    has_disruption = has_unavailability_entries(
+        blocked_people, blocked_resources, blocked_groups
+    )
+
+    if affected_activity_ids is not None:
+        resolved_affected = set(affected_activity_ids)
+    else:
+        resolved_affected = detect_affected_activity_ids(state, extra_unavailability)
+        if isinstance(extra_unavailability, RepairScheduleRequest) and extra_unavailability.affected_activity_ids:
+            resolved_affected |= set(extra_unavailability.affected_activity_ids)
+
+    for act_id in resolved_affected:
+        if act_id not in activities_by_id:
+            raise EntityNotFoundError("activity", act_id)
+
+    if not has_disruption and not resolved_affected:
+        raise ScheduleValidationError(
+            [
+                "REPAIR requires disruption information (extra_unavailability) "
+                "or explicit affected_activity_ids."
+            ]
+        )
+
+    if has_disruption and not resolved_affected:
+        early_result = SolverResult(
+            status=SolverOutcomeStatus.NO_CHANGES_NEEDED,
+            assignments=[],
+            affected_activity_ids=[],
+            moved_activity_ids=[],
+            solve_time_ms=0.0,
+            message=describe_solver_status(SolverOutcomeStatus.NO_CHANGES_NEEDED),
+        )
+        return set(), set(), set(), early_result
+
+    locked = set() if allow_move_others else (set(baseline_map.keys()) - resolved_affected)
+    return locked, set(baseline_map.keys()), resolved_affected, None
+
+
+def _compute_valid_day_start_pairs(
+    activity: Activity,
+    person: Person,
+    group: Group,
+    person_avail: set[tuple[DayOfWeek, int]],
+    group_avail: set[tuple[DayOfWeek, int]],
+    required_days: set[DayOfWeek] | None = None,
+    required_start_slots: set[int] | None = None,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
+    """Precompute feasible (day_idx, start_slot) pairs and Stage 2 time-preference weights.
+
+    `required_days`/`required_start_slots`, when given, are explicit hard requirements
+    (e.g. an unambiguous "on Tuesday" request) and filter out every other day/slot
+    entirely, so Stage 1 disruption minimization cannot keep an old placement that
+    violates them.
+    """
+    valid_pairs: list[tuple[int, int]] = []
+    pref_table: list[tuple[int, int, int]] = []
+
+    person_pref_window_slots = expand_windows(person.preferred_windows)
+    act_pref_days = set(activity.preferred_days)
+    person_pref_days = set(person.preferred_days)
+    act_pref_starts = set(activity.preferred_start_slots)
+
+    for day_idx, day in enumerate(DAY_ORDER):
+        if required_days is not None and day not in required_days:
+            continue
+        for start_slot in range(0, SLOTS_PER_DAY - activity.duration_slots + 1):
+            if required_start_slots is not None and start_slot not in required_start_slots:
+                continue
+            end_slot = start_slot + activity.duration_slots
+            slots_range = range(start_slot, end_slot)
+
+            # Hard Friday Jummah break (13:00-14:30 -> slots 10, 11, 12).
+            if day == JUMMA_BREAK_DAY and any(s in JUMMA_BREAK_SLOTS for s in slots_range):
+                continue
+
+            if not all((day, s) in person_avail and (day, s) in group_avail for s in slots_range):
+                continue
+
+            valid_pairs.append((day_idx, start_slot))
+
+            score = 0
+            if day in act_pref_days:
+                score += WEIGHT_ACTIVITY_DAY_PREF
+            if day in person_pref_days:
+                score += WEIGHT_PERSON_DAY_PREF
+            if start_slot in act_pref_starts:
+                score += WEIGHT_ACTIVITY_START_PREF
+            if person_pref_window_slots and all(
+                (day, s) in person_pref_window_slots for s in slots_range
+            ):
+                score += WEIGHT_PERSON_WINDOW_PREF
+            pref_table.append((day_idx, start_slot, score))
+
+    return valid_pairs, pref_table
+
+
+def _jummah_forbidden_pairs(duration_slots: int) -> list[tuple[int, int]]:
+    """Return all (FRI, start_slot) pairs whose duration intersects Friday slots 10, 11, 12."""
+    fri_idx = DAY_TO_INDEX[JUMMA_BREAK_DAY]
+    forbidden: list[tuple[int, int]] = []
+    for start_slot in range(SLOTS_PER_DAY):
+        end_slot = start_slot + duration_slots
+        if any(s in JUMMA_BREAK_SLOTS for s in range(start_slot, end_slot)):
+            forbidden.append((fri_idx, start_slot))
+    return forbidden
+
+
+def _build_unchanged_var(
+    model: cp_model.CpModel,
+    activity: Activity,
+    base_a: Assignment,
+    day_var: cp_model.IntVar,
+    start_var: cp_model.IntVar,
+    primary_bools: Mapping[str, cp_model.IntVar],
+    additional_bools: list[dict[str, cp_model.IntVar]],
+    valid_pairs: list[tuple[int, int]],
+    prefix: str,
+) -> cp_model.IntVar | None:
+    """Create a boolean variable that is 1 iff activity keeps its exact baseline placement."""
+    d_idx = DAY_TO_INDEX[base_a.day]
+    baseline_possible = (
+        (d_idx, base_a.start_slot) in valid_pairs
+        and base_a.resource_id in primary_bools
+        and len(base_a.additional_resource_ids) == len(additional_bools)
+        and all(
+            add_id in additional_bools[idx]
+            for idx, add_id in enumerate(base_a.additional_resource_ids)
+        )
+    )
+    if not baseline_possible:
+        return None
+
+    same_day = model.NewBoolVar(f"{prefix}_same_day_{activity.id}")
+    model.Add(day_var == d_idx).OnlyEnforceIf(same_day)
+    model.Add(day_var != d_idx).OnlyEnforceIf(same_day.Not())
+
+    same_start = model.NewBoolVar(f"{prefix}_same_start_{activity.id}")
+    model.Add(start_var == base_a.start_slot).OnlyEnforceIf(same_start)
+    model.Add(start_var != base_a.start_slot).OnlyEnforceIf(same_start.Not())
+
+    same_parts: list[cp_model.IntVar] = [
+        same_day,
+        same_start,
+        primary_bools[base_a.resource_id],
+    ]
+    for idx, add_id in enumerate(base_a.additional_resource_ids):
+        same_parts.append(additional_bools[idx][add_id])
+
+    unchanged = model.NewBoolVar(f"{prefix}_unchanged_{activity.id}")
+    model.AddBoolAnd(same_parts).OnlyEnforceIf(unchanged)
+    model.AddBoolOr([p.Not() for p in same_parts]).OnlyEnforceIf(unchanged.Not())
+    return unchanged
+
+
+def _build_cp_model(
+    state: ScheduleState,
+    people_by_id: Mapping[str, Person],
+    groups_by_id: Mapping[str, Group],
+    person_avail_map: Mapping[str, set[tuple[DayOfWeek, int]]],
+    group_avail_map: Mapping[str, set[tuple[DayOfWeek, int]]],
+    resource_avail_map: Mapping[str, set[tuple[DayOfWeek, int]]],
+    locked_ids: set[str],
+    disruption_tracked_ids: set[str],
+    baseline_map: Mapping[str, Assignment],
+    stability_target_id: str | None = None,
+    required_days_map: Mapping[str, set[DayOfWeek]] | None = None,
+    required_start_slots_map: Mapping[str, set[int]] | None = None,
+) -> tuple[_BuiltModel | None, str | None]:
+    """Construct a fresh CP-SAT model encoding all hard constraints and move indicators."""
+    model = cp_model.CpModel()
+    activity_vars: dict[str, _ActivityVars] = {}
+    moved_vars: dict[str, cp_model.IntVar] = {}
+    time_pref_vars: dict[str, cp_model.IntVar] = {}
+    resource_pref_terms: list[cp_model.IntVar] = []
+    target_stability_term: cp_model.IntVar | None = None
+
+    person_intervals: dict[str, list[cp_model.IntervalVar]] = defaultdict(list)
+    group_intervals: dict[str, list[cp_model.IntervalVar]] = defaultdict(list)
+    resource_intervals: dict[str, list[cp_model.IntervalVar]] = defaultdict(list)
+
+    for activity in state.activities:
+        person = people_by_id[activity.person_id]
+        group = groups_by_id[activity.group_id]
+
+        compat_primary = [
+            r
+            for r in state.resources
+            if is_primary_resource_compatible(r, activity.required_resource_type, group.size)
+        ]
+        if not compat_primary:
+            return None, (
+                f"No primary resource matches type '{activity.required_resource_type.value}' "
+                f"and capacity >= {group.size} for activity '{activity.id}'."
+            )
+
+        compat_additional: list[list[Resource]] = []
+        for idx, add_type in enumerate(activity.additional_resource_types):
+            matching = [
+                r for r in state.resources if is_additional_resource_compatible(r, (add_type,))
+            ]
+            if not matching:
+                return None, (
+                    f"No additional resource matches type '{add_type.value}' "
+                    f"(slot {idx}) for activity '{activity.id}'."
+                )
+            compat_additional.append(matching)
+
+        req_days = (required_days_map or {}).get(activity.id)
+        req_slots = (required_start_slots_map or {}).get(activity.id)
+        valid_pairs, pref_table = _compute_valid_day_start_pairs(
+            activity=activity,
+            person=person,
+            group=group,
+            person_avail=person_avail_map[person.id],
+            group_avail=group_avail_map[group.id],
+            required_days=req_days,
+            required_start_slots=req_slots,
+        )
+        if not valid_pairs:
+            if req_days or req_slots:
+                return None, (
+                    "No feasible day/time window satisfies the explicit required "
+                    f"day(s) {sorted(d.value for d in req_days) if req_days else 'any'} "
+                    f"and/or start slot(s) {sorted(req_slots) if req_slots else 'any'} "
+                    f"given availability and Jummah break constraints for activity '{activity.id}'."
+                )
+            return None, (
+                f"No feasible day/time window respects availability and Jummah break "
+                f"for activity '{activity.id}'."
+            )
+
+        day_var = model.NewIntVar(0, len(DAY_ORDER) - 1, f"day_{activity.id}")
+        start_var = model.NewIntVar(0, SLOTS_PER_DAY - 1, f"start_{activity.id}")
+
+        # Explicit daily bound: start_slot + duration_slots <= 20.
+        model.Add(start_var + activity.duration_slots <= SLOTS_PER_DAY)
+
+        # Explicit Friday Jummah break forbidden assignments.
+        jummah_pairs = _jummah_forbidden_pairs(activity.duration_slots)
+        if jummah_pairs:
+            model.AddForbiddenAssignments([day_var, start_var], jummah_pairs)
+
+        model.AddAllowedAssignments([day_var, start_var], valid_pairs)
+
+        max_score = max(row[2] for row in pref_table)
+        time_pref_var = model.NewIntVar(0, max(0, max_score), f"tpref_{activity.id}")
+        model.AddAllowedAssignments([day_var, start_var, time_pref_var], pref_table)
+        time_pref_vars[activity.id] = time_pref_var
+
+        week_start = model.NewIntVar(
+            0, len(DAY_ORDER) * SLOT_STRIDE - 1, f"wstart_{activity.id}"
+        )
+        model.Add(week_start == day_var * SLOT_STRIDE + start_var)
+
+        person_intervals[person.id].append(
+            model.NewIntervalVar(
+                week_start,
+                activity.duration_slots,
+                week_start + activity.duration_slots,
+                f"p_int_{activity.id}",
+            )
+        )
+        group_intervals[group.id].append(
+            model.NewIntervalVar(
+                week_start,
+                activity.duration_slots,
+                week_start + activity.duration_slots,
+                f"g_int_{activity.id}",
+            )
+        )
+
+        # Collect all boolean choices per resource_id within this activity to forbid duplicates.
+        per_activity_res_bools: dict[str, list[cp_model.IntVar]] = defaultdict(list)
+
+        primary_bools: dict[str, cp_model.IntVar] = {}
+        pref_primary_set = set(activity.preferred_resource_ids)
+        for res in compat_primary:
+            bvar = model.NewBoolVar(f"prim_{activity.id}_{res.id}")
+            primary_bools[res.id] = bvar
+            per_activity_res_bools[res.id].append(bvar)
+
+            resource_intervals[res.id].append(
+                model.NewOptionalIntervalVar(
+                    week_start,
+                    activity.duration_slots,
+                    week_start + activity.duration_slots,
+                    bvar,
+                    f"r_prim_int_{activity.id}_{res.id}",
+                )
+            )
+            res_avail = resource_avail_map[res.id]
+            invalid_res_pairs = [
+                (d_idx, s, 1)
+                for d_idx, s in valid_pairs
+                if not all(
+                    (DAY_ORDER[d_idx], slot) in res_avail
+                    for slot in range(s, s + activity.duration_slots)
+                )
+            ]
+            if invalid_res_pairs:
+                model.AddForbiddenAssignments([day_var, start_var, bvar], invalid_res_pairs)
+
+            if res.id in pref_primary_set:
+                resource_pref_terms.append(bvar * WEIGHT_PREFERRED_PRIMARY_RESOURCE)
+
+        model.AddExactlyOne(list(primary_bools.values()))
+
+        additional_bools: list[dict[str, cp_model.IntVar]] = []
+        pref_add_set = set(activity.preferred_additional_resource_ids)
+        for idx, matching_resources in enumerate(compat_additional):
+            slot_bools: dict[str, cp_model.IntVar] = {}
+            for res in matching_resources:
+                bvar = model.NewBoolVar(f"add_{activity.id}_{idx}_{res.id}")
+                slot_bools[res.id] = bvar
+                per_activity_res_bools[res.id].append(bvar)
+
+                resource_intervals[res.id].append(
+                    model.NewOptionalIntervalVar(
+                        week_start,
+                        activity.duration_slots,
+                        week_start + activity.duration_slots,
+                        bvar,
+                        f"r_add_int_{activity.id}_{idx}_{res.id}",
+                    )
+                )
+                res_avail = resource_avail_map[res.id]
+                invalid_res_pairs = [
+                    (d_idx, s, 1)
+                    for d_idx, s in valid_pairs
+                    if not all(
+                        (DAY_ORDER[d_idx], slot) in res_avail
+                        for slot in range(s, s + activity.duration_slots)
+                    )
+                ]
+                if invalid_res_pairs:
+                    model.AddForbiddenAssignments([day_var, start_var, bvar], invalid_res_pairs)
+
+                if res.id in pref_add_set:
+                    resource_pref_terms.append(bvar * WEIGHT_PREFERRED_ADDITIONAL_RESOURCE)
+
+            model.AddExactlyOne(list(slot_bools.values()))
+            additional_bools.append(slot_bools)
+
+        # Forbid assigning the same resource twice within one activity.
+        for bool_list in per_activity_res_bools.values():
+            if len(bool_list) > 1:
+                model.AddAtMostOne(bool_list)
+
+        activity_vars[activity.id] = _ActivityVars(
+            activity=activity,
+            day_var=day_var,
+            start_var=start_var,
+            primary_bools=primary_bools,
+            additional_bools=additional_bools,
+            valid_day_start_pairs=valid_pairs,
+            time_pref_table=pref_table,
+        )
+
+        # Apply locking constraint if activity is frozen.
+        if activity.id in locked_ids and activity.id in baseline_map:
+            base_a = baseline_map[activity.id]
+            d_idx = DAY_TO_INDEX[base_a.day]
+            if (d_idx, base_a.start_slot) not in valid_pairs:
+                return None, (
+                    f"Locked activity '{activity.id}' violates availability or Jummah constraints "
+                    f"at {base_a.day.value} slot {base_a.start_slot}."
+                )
+            if base_a.resource_id not in primary_bools:
+                return None, (
+                    f"Locked activity '{activity.id}' primary resource '{base_a.resource_id}' "
+                    "is incompatible."
+                )
+            if len(base_a.additional_resource_ids) != len(additional_bools):
+                return None, (
+                    f"Locked activity '{activity.id}' additional resource count does not match "
+                    "activity definition."
+                )
+
+            model.Add(day_var == d_idx)
+            model.Add(start_var == base_a.start_slot)
+            model.Add(primary_bools[base_a.resource_id] == 1)
+            for idx, add_id in enumerate(base_a.additional_resource_ids):
+                if add_id not in additional_bools[idx]:
+                    return None, (
+                        f"Locked activity '{activity.id}' additional resource '{add_id}' "
+                        f"at slot {idx} is incompatible."
+                    )
+                model.Add(additional_bools[idx][add_id] == 1)
+
+        # Build disruption indicator for Stage 1 minimization.
+        if activity.id in disruption_tracked_ids and activity.id in baseline_map:
+            base_a = baseline_map[activity.id]
+            unchanged = _build_unchanged_var(
+                model=model,
+                activity=activity,
+                base_a=base_a,
+                day_var=day_var,
+                start_var=start_var,
+                primary_bools=primary_bools,
+                additional_bools=additional_bools,
+                valid_pairs=valid_pairs,
+                prefix="disrupt",
+            )
+            moved_var = model.NewBoolVar(f"moved_{activity.id}")
+            if unchanged is None:
+                model.Add(moved_var == 1)
+            else:
+                model.Add(moved_var + unchanged == 1)
+
+            moved_vars[activity.id] = moved_var
+
+        if stability_target_id == activity.id and activity.id in baseline_map:
+            target_stability_term = _build_unchanged_var(
+                model=model,
+                activity=activity,
+                base_a=baseline_map[activity.id],
+                day_var=day_var,
+                start_var=start_var,
+                primary_bools=primary_bools,
+                additional_bools=additional_bools,
+                valid_pairs=valid_pairs,
+                prefix="target",
+            )
+
+    # Global NoOverlap constraints for people, student sections, and every room/equipment resource.
+    for intervals in person_intervals.values():
+        if len(intervals) > 1:
+            model.AddNoOverlap(intervals)
+    for intervals in group_intervals.values():
+        if len(intervals) > 1:
+            model.AddNoOverlap(intervals)
+    for intervals in resource_intervals.values():
+        if len(intervals) > 1:
+            model.AddNoOverlap(intervals)
+
+    return (
+        _BuiltModel(
+            model=model,
+            activity_vars=activity_vars,
+            moved_vars=moved_vars,
+            time_pref_vars=time_pref_vars,
+            resource_pref_terms=resource_pref_terms,
+            target_stability_term=target_stability_term,
+        ),
+        None,
+    )
+
+
+def _extract_assignments(
+    solver: cp_model.CpSolver,
+    built: _BuiltModel,
+) -> list[Assignment]:
+    """Materialize concrete Assignment objects from a solved CP-SAT instance."""
+    assignments: list[Assignment] = []
+    for act_id, avars in built.activity_vars.items():
+        day = DAY_ORDER[solver.Value(avars.day_var)]
+        start_slot = solver.Value(avars.start_var)
+        end_slot = start_slot + avars.activity.duration_slots
+
+        primary_id = next(
+            res_id for res_id, bvar in avars.primary_bools.items() if solver.Value(bvar) == 1
+        )
+        additional_ids = [
+            next(res_id for res_id, bvar in slot_bools.items() if solver.Value(bvar) == 1)
+            for slot_bools in avars.additional_bools
+        ]
+
+        assignments.append(
+            Assignment(
+                activity_id=act_id,
+                day=day,
+                start_slot=start_slot,
+                end_slot=end_slot,
+                resource_id=primary_id,
+                additional_resource_ids=additional_ids,
+            )
+        )
+    return assignments
+
+
+def _apply_hints(
+    built: _BuiltModel,
+    solution_assignments: list[Assignment],
+) -> None:
+    """Warm-start Stage 2 model with the valid solution found in Stage 1."""
+    sol_by_id = {a.activity_id: a for a in solution_assignments}
+    for act_id, avars in built.activity_vars.items():
+        sol = sol_by_id.get(act_id)
+        if sol is None:
+            continue
+        built.model.AddHint(avars.day_var, DAY_TO_INDEX[sol.day])
+        built.model.AddHint(avars.start_var, sol.start_slot)
+        for res_id, bvar in avars.primary_bools.items():
+            built.model.AddHint(bvar, 1 if res_id == sol.resource_id else 0)
+        for idx, slot_bools in enumerate(avars.additional_bools):
+            chosen = sol.additional_resource_ids[idx]
+            for res_id, bvar in slot_bools.items():
+                built.model.AddHint(bvar, 1 if res_id == chosen else 0)
+
+
+def _compute_moved_activity_ids(
+    assignments: list[Assignment],
+    baseline_map: Mapping[str, Assignment],
+) -> list[str]:
+    """Identify baseline activities whose concrete placement changed."""
+    moved: list[str] = []
+    for assignment in assignments:
+        base = baseline_map.get(assignment.activity_id)
+        if base is not None and assignment.placement_signature() != base.placement_signature():
+            moved.append(assignment.activity_id)
+    return moved
+
+
+def _compute_preference_score(
+    solver: cp_model.CpSolver,
+    built: _BuiltModel,
+) -> int:
+    """Evaluate total Stage 2 preference score on a solved CP-SAT model."""
+    total = sum(solver.Value(var) for var in built.time_pref_vars.values())
+    for term in built.resource_pref_terms:
+        total += solver.Value(term)
+    return int(total)
+
+
+def solve_schedule(
+    state: ScheduleState,
+    operation: OperationType | None = None,
+    locked_activity_ids: set[str] | Iterable[str] | None = None,
+    target_activity_id: str | None = None,
+    affected_activity_ids: set[str] | Iterable[str] | None = None,
+    allow_move_others: bool = False,
+    extra_unavailability: RepairScheduleRequest | Mapping[str, Any] | None = None,
+    baseline_assignments: Mapping[str, Assignment] | None = None,
+    timeout_seconds: float = 5.0,
+    required_days: Iterable[DayOfWeek] | None = None,
+    required_start_slots: Iterable[int] | None = None,
+) -> SolverResult:
+    """Solve schedule using hard constraints and two-stage lexicographic optimization.
+
+    `required_days`/`required_start_slots`, when given alongside `target_activity_id`,
+    are explicit hard requirements applied only to that one activity (e.g. an ADD/UPDATE
+    request that unambiguously says "on Tuesday") and are enforced as a hard CP-SAT
+    filter in both stages, so Stage 1 disruption minimization cannot keep an old
+    placement that violates them.
+    """
+    wall_start = time.perf_counter()
+    _validate_timezone_state(state)
+
+    baseline_map = (
+        dict(baseline_assignments)
+        if baseline_assignments is not None
+        else {a.activity_id: a for a in state.assignments}
+    )
+
+    required_days_set = set(required_days) if required_days else None
+    required_start_slots_set = set(required_start_slots) if required_start_slots else None
+    required_days_map: dict[str, set[DayOfWeek]] = (
+        {target_activity_id: required_days_set}
+        if target_activity_id and required_days_set
+        else {}
+    )
+    required_start_slots_map: dict[str, set[int]] = (
+        {target_activity_id: required_start_slots_set}
+        if target_activity_id and required_start_slots_set
+        else {}
+    )
+
+    locked_ids, disruption_tracked_ids, affected_ids, early_result = _resolve_operation_policy(
+        state=state,
+        operation=operation,
+        locked_activity_ids=locked_activity_ids,
+        target_activity_id=target_activity_id,
+        affected_activity_ids=affected_activity_ids,
+        allow_move_others=allow_move_others,
+        extra_unavailability=extra_unavailability,
+        baseline_map=baseline_map,
+    )
+    if early_result is not None:
+        early_result.solve_time_ms = (time.perf_counter() - wall_start) * 1000.0
+        return early_result
+
+    if not state.activities:
+        return SolverResult(
+            status=SolverOutcomeStatus.OPTIMAL,
+            assignments=[],
+            affected_activity_ids=sorted(affected_ids),
+            moved_activity_ids=[],
+            stage1_status=SolverOutcomeStatus.OPTIMAL,
+            stage2_status=SolverOutcomeStatus.OPTIMAL,
+            stage1_moved_count=0,
+            preference_score=0,
+            solve_time_ms=(time.perf_counter() - wall_start) * 1000.0,
+            message=describe_solver_status(SolverOutcomeStatus.OPTIMAL),
+        )
+
+    people_by_id = {p.id: p for p in state.people}
+    groups_by_id = {g.id: g for g in state.groups}
+    for activity in state.activities:
+        if activity.person_id not in people_by_id:
+            raise EntityNotFoundError("person", activity.person_id)
+        if activity.group_id not in groups_by_id:
+            raise EntityNotFoundError("group", activity.group_id)
+
+    blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
+        extra_unavailability
+    )
+    person_avail_map = {
+        p.id: expand_windows(p.availability) - blocked_people.get(p.id, set())
+        for p in state.people
+    }
+    group_avail_map = {
+        g.id: expand_windows(g.availability) - blocked_groups.get(g.id, set())
+        for g in state.groups
+    }
+    resource_avail_map = {
+        r.id: expand_windows(r.operating_hours) - blocked_resources.get(r.id, set())
+        for r in state.resources
+    }
+
+    safe_timeout = max(0.0, timeout_seconds)
+    stage1_timeout = safe_timeout * 0.5
+    stage2_timeout = max(0.0, safe_timeout - stage1_timeout)
+
+    # ---------------- STAGE 1: Minimize existing activities moved ----------------
+    stability_id = target_activity_id if operation == OperationType.UPDATE else None
+    built1, build_err = _build_cp_model(
+        state=state,
+        people_by_id=people_by_id,
+        groups_by_id=groups_by_id,
+        person_avail_map=person_avail_map,
+        group_avail_map=group_avail_map,
+        resource_avail_map=resource_avail_map,
+        locked_ids=locked_ids,
+        disruption_tracked_ids=disruption_tracked_ids,
+        baseline_map=baseline_map,
+        stability_target_id=stability_id,
+        required_days_map=required_days_map,
+        required_start_slots_map=required_start_slots_map,
+    )
+    if built1 is None:
+        return SolverResult(
+            status=SolverOutcomeStatus.INFEASIBLE,
+            assignments=[],
+            affected_activity_ids=sorted(affected_ids),
+            moved_activity_ids=[],
+            stage1_status=SolverOutcomeStatus.INFEASIBLE,
+            solve_time_ms=(time.perf_counter() - wall_start) * 1000.0,
+            message=build_err or describe_solver_status(SolverOutcomeStatus.INFEASIBLE),
+        )
+
+    if built1.moved_vars:
+        built1.model.Minimize(sum(built1.moved_vars.values()))
+
+    solver1 = cp_model.CpSolver()
+    solver1.parameters.max_time_in_seconds = stage1_timeout
+    raw_status1 = solver1.Solve(built1.model)
+    stage1_status = map_ortools_status(raw_status1)
+
+    if stage1_status not in (SolverOutcomeStatus.OPTIMAL, SolverOutcomeStatus.FEASIBLE):
+        return SolverResult(
+            status=stage1_status,
+            assignments=[],
+            affected_activity_ids=sorted(affected_ids),
+            moved_activity_ids=[],
+            stage1_status=stage1_status,
+            solve_time_ms=(time.perf_counter() - wall_start) * 1000.0,
+            message=describe_solver_status(stage1_status),
+        )
+
+    stage1_assignments = _extract_assignments(solver1, built1)
+    stage1_moved_count = sum(solver1.Value(var) for var in built1.moved_vars.values())
+
+    # ---------------- STAGE 2: Optimize preferences within moved bound -----------
+    built2, _ = _build_cp_model(
+        state=state,
+        people_by_id=people_by_id,
+        groups_by_id=groups_by_id,
+        person_avail_map=person_avail_map,
+        group_avail_map=group_avail_map,
+        resource_avail_map=resource_avail_map,
+        locked_ids=locked_ids,
+        disruption_tracked_ids=disruption_tracked_ids,
+        baseline_map=baseline_map,
+        stability_target_id=stability_id,
+        required_days_map=required_days_map,
+        required_start_slots_map=required_start_slots_map,
+    )
+    assert built2 is not None  # Identical hard constraints to built1.
+
+    _apply_hints(built2, stage1_assignments)
+
+    if built2.moved_vars:
+        total_moved_expr = sum(built2.moved_vars.values())
+        if stage1_status == SolverOutcomeStatus.OPTIMAL:
+            built2.model.Add(total_moved_expr == stage1_moved_count)
+        else:
+            # Stage 1 was only FEASIBLE: cap moved count at incumbent and never claim global optimality.
+            built2.model.Add(total_moved_expr <= stage1_moved_count)
+
+    pref_expr = sum(built2.time_pref_vars.values()) + sum(built2.resource_pref_terms)
+    if built2.target_stability_term is not None:
+        pref_expr = pref_expr + built2.target_stability_term * WEIGHT_TARGET_STABILITY
+    if stage1_status == SolverOutcomeStatus.FEASIBLE and built2.moved_vars:
+        built2.model.Maximize(pref_expr - 1000 * sum(built2.moved_vars.values()))
+    else:
+        built2.model.Maximize(pref_expr)
+
+    solver2 = cp_model.CpSolver()
+    solver2.parameters.max_time_in_seconds = stage2_timeout
+    raw_status2 = solver2.Solve(built2.model)
+    stage2_status = map_ortools_status(raw_status2)
+
+    if stage2_status in (SolverOutcomeStatus.OPTIMAL, SolverOutcomeStatus.FEASIBLE):
+        final_assignments = _extract_assignments(solver2, built2)
+        pref_score = _compute_preference_score(solver2, built2)
+        if (
+            stage1_status == SolverOutcomeStatus.OPTIMAL
+            and stage2_status == SolverOutcomeStatus.OPTIMAL
+        ):
+            final_status = SolverOutcomeStatus.OPTIMAL
+        else:
+            final_status = SolverOutcomeStatus.FEASIBLE
+        message = describe_solver_status(final_status)
+    else:
+        # Stage 2 hit timeout/UNKNOWN without returning a new solution; preserve Stage 1 solution.
+        final_assignments = stage1_assignments
+        pref_score = _compute_preference_score(solver1, built1)
+        final_status = SolverOutcomeStatus.FEASIBLE
+        message = (
+            "Stage 1 found a valid schedule, while Stage 2 preference optimization "
+            f"ended with {stage2_status.value}; returning Stage 1 solution as FEASIBLE."
+        )
+
+    moved_ids = _compute_moved_activity_ids(final_assignments, baseline_map)
+    return SolverResult(
+        status=final_status,
+        assignments=final_assignments,
+        affected_activity_ids=sorted(affected_ids),
+        moved_activity_ids=moved_ids,
+        stage1_status=stage1_status,
+        stage2_status=stage2_status,
+        stage1_moved_count=stage1_moved_count,
+        preference_score=pref_score,
+        solve_time_ms=(time.perf_counter() - wall_start) * 1000.0,
+        message=message,
+    )

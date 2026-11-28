@@ -1,0 +1,53 @@
+"""Abstract repository contract decoupling business logic from storage backends."""
+
+from abc import ABC, abstractmethod
+
+from zeroclash.domain.models import (
+    ChangeHistoryEntry,
+    ScheduleProposal,
+    ScheduleState,
+)
+
+
+class ScheduleRepository(ABC):
+    """Persistence contract for schedules, proposals, and revision history."""
+
+    @abstractmethod
+    def initialize_if_empty(self, seed_state: ScheduleState) -> ScheduleState:
+        """Seed the repository only if no active schedule exists yet."""
+
+    @abstractmethod
+    def reset_to_seed(
+        self,
+        seed_state: ScheduleState,
+        actor: str = "human",
+    ) -> ScheduleState:
+        """Reset the active schedule back to revision 1 seed state and mark pending proposals stale."""
+
+    @abstractmethod
+    def get_active_schedule(self) -> ScheduleState:
+        """Return the currently active committed schedule state."""
+
+    @abstractmethod
+    def save_proposal(self, proposal: ScheduleProposal) -> ScheduleProposal:
+        """Persist a newly created proposal."""
+
+    @abstractmethod
+    def get_proposal(self, proposal_id: str) -> ScheduleProposal:
+        """Fetch a proposal by its unique identifier."""
+
+    @abstractmethod
+    def commit_proposal(
+        self,
+        proposal_id: str,
+        actor: str = "human",
+    ) -> ScheduleState:
+        """Verify proposal freshness and validation, commit next revision, and record history."""
+
+    @abstractmethod
+    def reject_proposal(self, proposal_id: str) -> ScheduleProposal:
+        """Mark a pending proposal as rejected without altering the active schedule."""
+
+    @abstractmethod
+    def list_history(self) -> list[ChangeHistoryEntry]:
+        """Return schedule revision history entries in chronological order."""

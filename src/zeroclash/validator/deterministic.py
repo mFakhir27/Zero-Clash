@@ -1,0 +1,680 @@
+"""Independent deterministic schedule and policy validator.
+
+This module intentionally has zero dependencies on OR-Tools, Gemini, Streamlit,
+or Firestore so every proposed schedule can be verified independently.
+"""
+
+from collections.abc import Mapping
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, Field
+
+from zeroclash.domain.disruption import (
+    detect_affected_activity_ids,
+    expand_windows,
+    has_unavailability_entries,
+    parse_extra_unavailability,
+)
+from zeroclash.domain.models import (
+    DEFAULT_INSTITUTION_TIMEZONE,
+    JUMMA_BREAK_DAY,
+    JUMMA_BREAK_SLOTS,
+    SLOTS_PER_DAY,
+    Activity,
+    Assignment,
+    DayOfWeek,
+    OperationType,
+    ScheduleState,
+    is_additional_resource_compatible,
+    is_primary_resource_compatible,
+    resolve_updated_preferences,
+)
+from zeroclash.domain.requests import (
+    RepairScheduleRequest,
+    UpdateActivityRequest,
+)
+
+CHECKED_CONSTRAINTS: tuple[str, ...] = (
+    "activity_assignments_complete",
+    "entity_references_exist",
+    "slot_bounds_valid",
+    "end_of_day_bound_le_20",
+    "assignment_duration_matches_activity",
+    "no_person_overlap",
+    "no_group_overlap",
+    "no_resource_overlap",
+    "resource_capacity_sufficient",
+    "resource_type_matches",
+    "additional_resources_valid",
+    "no_duplicate_resources_in_activity",
+    "person_availability_respected",
+    "visiting_faculty_availability_respected",
+    "group_availability_respected",
+    "resource_operating_hours_respected",
+    "friday_jummah_break_respected",
+    "institution_timezone_asia_karachi",
+    "operation_preservation_policy",
+    "explicit_required_day_slot_constraints_respected",
+)
+
+
+class ValidationResult(BaseModel):
+    """Structured outcome returned by the independent deterministic validator."""
+
+    passed: bool
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    checked_constraints: list[str] = Field(default_factory=list)
+
+
+def _activity_core_signature(
+    activity: Activity,
+) -> tuple[str, str, str, int, str, tuple[str, ...]]:
+    """Return comparable core definition tuple for activity preservation checks."""
+    return (
+        activity.title,
+        activity.person_id,
+        activity.group_id,
+        activity.duration_slots,
+        activity.required_resource_type.value,
+        tuple(rt.value for rt in activity.additional_resource_types),
+    )
+
+
+def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]) -> None:
+    """Validate Asia/Karachi institutional timezone and aware state timestamp."""
+    if state.timezone != DEFAULT_INSTITUTION_TIMEZONE:
+        errors.append(
+            f"Institution timezone must be '{DEFAULT_INSTITUTION_TIMEZONE}', "
+            f"got '{state.timezone}'."
+        )
+        return
+
+    try:
+        karachi_tz = ZoneInfo(state.timezone)
+    except ZoneInfoNotFoundError:
+        errors.append(f"Unable to load ZoneInfo('{state.timezone}').")
+        return
+
+    if state.updated_at.tzinfo is None or state.updated_at.utcoffset() is None:
+        errors.append("ScheduleState.updated_at must be timezone-aware.")
+        return
+
+    converted = state.updated_at.astimezone(karachi_tz)
+    if converted.tzinfo is None:
+        errors.append("Failed to convert ScheduleState.updated_at to Asia/Karachi.")
+    elif state.updated_at.utcoffset() != converted.utcoffset():
+        warnings.append(
+            "ScheduleState.updated_at was stored in a non-PKT offset and converted to Asia/Karachi."
+        )
+
+
+def _check_required_placement(
+    candidate_state: ScheduleState,
+    activity_id: str,
+    required_days: set[DayOfWeek] | None,
+    required_start_slots: set[int] | None,
+    errors: list[str],
+) -> None:
+    """Verify one activity's candidate assignment satisfies explicit hard day/slot requirements.
+
+    These are independent of the solver: even if a buggy or stubbed solver returns an
+    assignment that silently ignores an explicit hard requirement (e.g. "on Tuesday"),
+    this check catches it so autonomous mode never commits an unsatisfied revision.
+    """
+    if not required_days and not required_start_slots:
+        return
+    assignment = next(
+        (a for a in candidate_state.assignments if a.activity_id == activity_id), None
+    )
+    if assignment is None:
+        return
+    if required_days and assignment.day not in required_days:
+        errors.append(
+            f"Activity '{activity_id}' has an explicit hard requirement to be scheduled on "
+            f"{sorted(d.value for d in required_days)}, but was placed on '{assignment.day.value}'."
+        )
+    if required_start_slots and assignment.start_slot not in required_start_slots:
+        errors.append(
+            f"Activity '{activity_id}' has an explicit hard requirement to start at slot(s) "
+            f"{sorted(required_start_slots)}, but was placed at start_slot {assignment.start_slot}."
+        )
+
+
+def _check_preservation_policy(
+    baseline_state: ScheduleState,
+    candidate_state: ScheduleState,
+    operation: OperationType,
+    allow_move_others: bool,
+    target_activity_id: str | None,
+    affected_ids: set[str],
+    has_disruption: bool,
+    update_request: UpdateActivityRequest | None,
+    errors: list[str],
+    warnings: list[str],
+    required_days: set[DayOfWeek] | None = None,
+    required_start_slots: set[int] | None = None,
+) -> None:
+    """Verify operation-specific preservation and permission rules."""
+    base_activities = {a.id: a for a in baseline_state.activities}
+    base_assignments = {a.activity_id: a for a in baseline_state.assignments}
+    cand_activities = {a.id: a for a in candidate_state.activities}
+    cand_assignments = {a.activity_id: a for a in candidate_state.assignments}
+
+    if operation == OperationType.ADD:
+        if allow_move_others:
+            warnings.append(
+                "allow_move_others=True is ignored for ADD; existing activities remain locked."
+            )
+
+        added_ids = set(cand_activities) - set(base_activities)
+        if not added_ids:
+            errors.append("ADD operation must introduce at least one new activity.")
+        elif len(added_ids) == 1:
+            _check_required_placement(
+                candidate_state, next(iter(added_ids)), required_days, required_start_slots, errors
+            )
+
+        for act_id, base_act in base_activities.items():
+            cand_act = cand_activities.get(act_id)
+            if cand_act is None:
+                errors.append(f"ADD removed existing activity '{act_id}'.")
+                continue
+            if cand_act.model_dump() != base_act.model_dump():
+                errors.append(
+                    f"ADD modified definition of existing activity '{act_id}' ({base_act.title})."
+                )
+            base_assign = base_assignments.get(act_id)
+            cand_assign = cand_assignments.get(act_id)
+            if base_assign is None or cand_assign is None:
+                errors.append(f"ADD is missing assignment for existing activity '{act_id}'.")
+            elif cand_assign.placement_signature() != base_assign.placement_signature():
+                errors.append(
+                    f"ADD moved existing activity '{act_id}' ({base_act.title}), which is forbidden."
+                )
+        return
+
+    if operation == OperationType.UPDATE:
+        if not target_activity_id or target_activity_id not in base_activities:
+            errors.append(
+                f"UPDATE requires a valid target_activity_id present in baseline_state; "
+                f"got '{target_activity_id}'."
+            )
+            return
+
+        _check_required_placement(
+            candidate_state, target_activity_id, required_days, required_start_slots, errors
+        )
+
+        extra_added = set(cand_activities) - set(base_activities)
+        if extra_added:
+            errors.append(
+                f"UPDATE may not add unrelated new activities: {sorted(extra_added)}."
+            )
+
+        missing = set(base_activities) - set(cand_activities)
+        if missing:
+            errors.append(f"UPDATE removed existing activities: {sorted(missing)}.")
+
+        cand_groups = {g.id: g for g in candidate_state.groups}
+        cand_resources = {r.id: r for r in candidate_state.resources}
+        base_target = base_activities[target_activity_id]
+        cand_target = cand_activities.get(target_activity_id)
+
+        if cand_target is not None:
+            target_group = cand_groups.get(cand_target.group_id)
+            if target_group is not None:
+                for pref_res_id in cand_target.preferred_resource_ids:
+                    pref_res = cand_resources.get(pref_res_id)
+                    if pref_res is not None and not is_primary_resource_compatible(
+                        pref_res,
+                        cand_target.required_resource_type,
+                        target_group.size,
+                    ):
+                        errors.append(
+                            f"UPDATE target activity '{target_activity_id}' retains incompatible "
+                            f"preferred_resource_id '{pref_res_id}' for type "
+                            f"'{cand_target.required_resource_type.value}' and group size {target_group.size}."
+                        )
+            for pref_add_id in cand_target.preferred_additional_resource_ids:
+                pref_add = cand_resources.get(pref_add_id)
+                if pref_add is not None and not is_additional_resource_compatible(
+                    pref_add,
+                    cand_target.additional_resource_types,
+                ):
+                    errors.append(
+                        f"UPDATE target activity '{target_activity_id}' retains incompatible "
+                        f"preferred_additional_resource_id '{pref_add_id}' for "
+                        f"additional_resource_types={[rt.value for rt in cand_target.additional_resource_types]}."
+                    )
+
+        if update_request is not None:
+            if update_request.activity_id != target_activity_id:
+                errors.append(
+                    f"UPDATE target mismatch: request targets '{update_request.activity_id}', "
+                    f"but validation target_activity_id is '{target_activity_id}'."
+                )
+            if cand_target is not None:
+                effective_group_id = (
+                    update_request.group_id
+                    if update_request.group_id is not None
+                    else base_target.group_id
+                )
+                effective_required_type = (
+                    update_request.required_resource_type
+                    if update_request.required_resource_type is not None
+                    else base_target.required_resource_type
+                )
+                effective_additional_types = (
+                    update_request.additional_resource_types
+                    if update_request.additional_resource_types is not None
+                    else base_target.additional_resource_types
+                )
+                effective_group = cand_groups.get(effective_group_id)
+                expected_primary_prefs, expected_add_prefs = resolve_updated_preferences(
+                    base_target,
+                    target_group_id=effective_group_id,
+                    target_group_size=effective_group.size if effective_group is not None else 0,
+                    target_required_type=effective_required_type,
+                    target_additional_types=effective_additional_types,
+                    requested_preferred_primary=update_request.preferred_resource_ids,
+                    requested_preferred_additional=update_request.preferred_additional_resource_ids,
+                    resources_by_id=cand_resources,
+                )
+                for fname in (
+                    "title",
+                    "person_id",
+                    "group_id",
+                    "duration_slots",
+                    "required_resource_type",
+                    "additional_resource_types",
+                    "preferred_days",
+                    "preferred_start_slots",
+                ):
+                    requested_val = getattr(update_request, fname)
+                    expected_val = (
+                        requested_val
+                        if requested_val is not None
+                        else getattr(base_target, fname)
+                    )
+                    actual_val = getattr(cand_target, fname)
+                    if actual_val != expected_val:
+                        errors.append(
+                            f"UPDATE failed to apply expected '{fname}' on target activity "
+                            f"'{target_activity_id}': expected {expected_val!r}, got {actual_val!r}."
+                        )
+                if cand_target.preferred_resource_ids != expected_primary_prefs:
+                    errors.append(
+                        f"UPDATE failed to apply expected 'preferred_resource_ids' on target activity "
+                        f"'{target_activity_id}': expected {expected_primary_prefs!r}, "
+                        f"got {cand_target.preferred_resource_ids!r}."
+                    )
+                if cand_target.preferred_additional_resource_ids != expected_add_prefs:
+                    errors.append(
+                        f"UPDATE failed to apply expected 'preferred_additional_resource_ids' on target activity "
+                        f"'{target_activity_id}': expected {expected_add_prefs!r}, "
+                        f"got {cand_target.preferred_additional_resource_ids!r}."
+                    )
+
+        for act_id, base_act in base_activities.items():
+            if act_id == target_activity_id:
+                continue
+            cand_act = cand_activities.get(act_id)
+            if cand_act is not None and cand_act.model_dump() != base_act.model_dump():
+                errors.append(
+                    f"UPDATE modified unrelated activity definition '{act_id}' ({base_act.title})."
+                )
+            if not allow_move_others:
+                base_assign = base_assignments.get(act_id)
+                cand_assign = cand_assignments.get(act_id)
+                if base_assign is not None and cand_assign is not None:
+                    if cand_assign.placement_signature() != base_assign.placement_signature():
+                        errors.append(
+                            f"UPDATE moved non-target activity '{act_id}' ({base_act.title}) "
+                            "without allow_move_others=True."
+                        )
+        return
+
+    if operation == OperationType.REPAIR:
+        if not has_disruption and not affected_ids:
+            errors.append(
+                "REPAIR requires disruption information (extra_unavailability) or explicit affected_activity_ids."
+            )
+            return
+
+        if has_disruption and not affected_ids:
+            warnings.append(
+                "No baseline activities were affected by the reported disruption."
+            )
+
+        extra_added = set(cand_activities) - set(base_activities)
+        if extra_added:
+            errors.append(f"REPAIR may not add new activities: {sorted(extra_added)}.")
+        missing = set(base_activities) - set(cand_activities)
+        if missing:
+            errors.append(f"REPAIR removed existing activities: {sorted(missing)}.")
+
+        for act_id, base_act in base_activities.items():
+            cand_act = cand_activities.get(act_id)
+            if cand_act is not None and cand_act.model_dump() != base_act.model_dump():
+                errors.append(
+                    f"REPAIR altered definition of activity '{act_id}' ({base_act.title})."
+                )
+
+            if not allow_move_others and act_id not in affected_ids:
+                base_assign = base_assignments.get(act_id)
+                cand_assign = cand_assignments.get(act_id)
+                if base_assign is not None and cand_assign is not None:
+                    if cand_assign.placement_signature() != base_assign.placement_signature():
+                        errors.append(
+                            f"REPAIR moved unaffected activity '{act_id}' ({base_act.title}) "
+                            "without allow_move_others=True."
+                        )
+
+
+def validate_schedule(
+    baseline_state: ScheduleState,
+    candidate_state: ScheduleState,
+    operation: OperationType,
+    allow_move_others: bool = False,
+    target_activity_id: str | None = None,
+    affected_activity_ids: set[str] | list[str] | None = None,
+    extra_unavailability: RepairScheduleRequest | Mapping[str, Any] | None = None,
+    update_request: UpdateActivityRequest | None = None,
+    required_days: set[DayOfWeek] | None = None,
+    required_start_slots: set[int] | None = None,
+) -> ValidationResult:
+    """Independently verify all hard scheduling constraints and operation policies."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
+        extra_unavailability
+    )
+    has_disruption = has_unavailability_entries(
+        blocked_people, blocked_resources, blocked_groups
+    )
+
+    _check_timezone(candidate_state, errors, warnings)
+
+    people_by_id = {p.id: p for p in candidate_state.people}
+    groups_by_id = {g.id: g for g in candidate_state.groups}
+    resources_by_id = {r.id: r for r in candidate_state.resources}
+    activities_by_id = {a.id: a for a in candidate_state.activities}
+    assignments_by_activity_id = {a.activity_id: a for a in candidate_state.assignments}
+
+    for assignment in candidate_state.assignments:
+        if assignment.activity_id not in activities_by_id:
+            errors.append(
+                f"Assignment references unknown activity '{assignment.activity_id}'."
+            )
+
+    person_avail_map = {
+        p.id: expand_windows(p.availability) - blocked_people.get(p.id, set())
+        for p in candidate_state.people
+    }
+    group_avail_map = {
+        g.id: expand_windows(g.availability) - blocked_groups.get(g.id, set())
+        for g in candidate_state.groups
+    }
+    resource_avail_map = {
+        r.id: expand_windows(r.operating_hours) - blocked_resources.get(r.id, set())
+        for r in candidate_state.resources
+    }
+
+    person_slots: dict[tuple[str, DayOfWeek, int], str] = {}
+    group_slots: dict[tuple[str, DayOfWeek, int], str] = {}
+    resource_slots: dict[tuple[str, DayOfWeek, int], str] = {}
+
+    for activity in candidate_state.activities:
+        person = people_by_id.get(activity.person_id)
+        if person is None:
+            errors.append(
+                f"Activity '{activity.id}' references missing person '{activity.person_id}'."
+            )
+
+        group = groups_by_id.get(activity.group_id)
+        if group is None:
+            errors.append(
+                f"Activity '{activity.id}' references missing group '{activity.group_id}'."
+            )
+
+        for pref_res_id in activity.preferred_resource_ids:
+            pref_res = resources_by_id.get(pref_res_id)
+            if pref_res is None:
+                warnings.append(
+                    f"Activity '{activity.id}' lists unknown preferred resource '{pref_res_id}'."
+                )
+            elif group is not None and not is_primary_resource_compatible(
+                pref_res, activity.required_resource_type, group.size
+            ):
+                warnings.append(
+                    f"Activity '{activity.id}' lists incompatible preferred primary resource '{pref_res_id}'."
+                )
+
+        for pref_add_id in activity.preferred_additional_resource_ids:
+            pref_add = resources_by_id.get(pref_add_id)
+            if pref_add is None:
+                warnings.append(
+                    f"Activity '{activity.id}' lists unknown preferred additional resource '{pref_add_id}'."
+                )
+            elif not is_additional_resource_compatible(
+                pref_add, activity.additional_resource_types
+            ):
+                warnings.append(
+                    f"Activity '{activity.id}' lists incompatible preferred additional resource '{pref_add_id}'."
+                )
+
+        assignment = assignments_by_activity_id.get(activity.id)
+        if assignment is None:
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) does not have an assignment."
+            )
+            continue
+
+        primary_resource = resources_by_id.get(assignment.resource_id)
+        if primary_resource is None:
+            errors.append(
+                f"Assignment for '{activity.id}' references missing resource '{assignment.resource_id}'."
+            )
+
+        # Duplicate resource check within one activity (primary + additional).
+        all_assigned_res_ids = assignment.all_resource_ids()
+        if len(set(all_assigned_res_ids)) != len(all_assigned_res_ids):
+            errors.append(
+                f"Activity '{activity.id}' has duplicate resource allocation: {all_assigned_res_ids}."
+            )
+
+        # Positional 1-to-1 validation for additional resources.
+        if len(assignment.additional_resource_ids) != len(activity.additional_resource_types):
+            errors.append(
+                f"Activity '{activity.id}' requires {len(activity.additional_resource_types)} "
+                f"additional resource(s), but assignment provides {len(assignment.additional_resource_ids)}."
+            )
+
+        additional_resources: list[tuple[int, str, Any]] = []
+        for idx, add_res_id in enumerate(assignment.additional_resource_ids):
+            add_res = resources_by_id.get(add_res_id)
+            if add_res is None:
+                errors.append(
+                    f"Assignment for '{activity.id}' references missing additional resource '{add_res_id}'."
+                )
+                continue
+            if idx < len(activity.additional_resource_types):
+                expected_type = activity.additional_resource_types[idx]
+                if not is_additional_resource_compatible(add_res, (expected_type,)):
+                    errors.append(
+                        f"Additional resource at position {idx} for '{activity.id}' requires "
+                        f"type '{expected_type.value}', but '{add_res.name}' is '{add_res.resource_type.value}'."
+                    )
+            additional_resources.append((idx, add_res_id, add_res))
+
+        # Slot bounds and duration consistency.
+        if (
+            assignment.start_slot < 0
+            or assignment.end_slot > SLOTS_PER_DAY
+            or assignment.start_slot >= assignment.end_slot
+        ):
+            errors.append(
+                f"Assignment for '{activity.id}' has invalid slot range "
+                f"[{assignment.start_slot}, {assignment.end_slot})."
+            )
+            continue
+
+        if assignment.start_slot + activity.duration_slots > SLOTS_PER_DAY:
+            errors.append(
+                f"Activity '{activity.id}' exceeds 18:00 daily bound: "
+                f"start_slot ({assignment.start_slot}) + duration_slots ({activity.duration_slots}) > {SLOTS_PER_DAY}."
+            )
+
+        assigned_duration = assignment.end_slot - assignment.start_slot
+        if assigned_duration != activity.duration_slots:
+            errors.append(
+                f"Assignment duration ({assigned_duration}) for '{activity.id}' "
+                f"does not match activity duration ({activity.duration_slots})."
+            )
+
+        # Primary resource type and capacity checks.
+        if primary_resource is not None:
+            if primary_resource.resource_type != activity.required_resource_type:
+                errors.append(
+                    f"Activity '{activity.id}' requires resource type '{activity.required_resource_type.value}', "
+                    f"but '{primary_resource.name}' is '{primary_resource.resource_type.value}'."
+                )
+            if group is not None and primary_resource.capacity < group.size:
+                errors.append(
+                    f"Room '{primary_resource.name}' (capacity {primary_resource.capacity}) cannot accommodate "
+                    f"section '{group.name}' (size {group.size}) for '{activity.id}'."
+                )
+
+        # Slot-by-slot availability, Jummah break, and overlap checks.
+        jummah_violation_reported = False
+        person_avail_violation_reported = False
+        group_avail_violation_reported = False
+        primary_avail_violation_reported = False
+        add_avail_reported: set[str] = set()
+
+        for slot in range(assignment.start_slot, assignment.end_slot):
+            if assignment.day == JUMMA_BREAK_DAY and slot in JUMMA_BREAK_SLOTS:
+                if not jummah_violation_reported:
+                    errors.append(
+                        f"Activity '{activity.id}' ({activity.title}) overlaps the Friday "
+                        "13:00-14:30 Jummah prayer break (slots 10, 11, 12)."
+                    )
+                    jummah_violation_reported = True
+
+            day_slot = (assignment.day, slot)
+
+            if person is not None and day_slot not in person_avail_map[person.id]:
+                if not person_avail_violation_reported:
+                    role_label = (
+                        "Visiting faculty"
+                        if person.role == "visiting_faculty"
+                        else "Faculty"
+                    )
+                    errors.append(
+                        f"{role_label} '{person.name}' is unavailable on {assignment.day.value} "
+                        f"slot {slot} for '{activity.id}'."
+                    )
+                    person_avail_violation_reported = True
+
+            if group is not None and day_slot not in group_avail_map[group.id]:
+                if not group_avail_violation_reported:
+                    errors.append(
+                        f"Student group '{group.name}' is unavailable on {assignment.day.value} "
+                        f"slot {slot} for '{activity.id}'."
+                    )
+                    group_avail_violation_reported = True
+
+            if primary_resource is not None and day_slot not in resource_avail_map[primary_resource.id]:
+                if not primary_avail_violation_reported:
+                    errors.append(
+                        f"Resource '{primary_resource.name}' is outside operating hours on "
+                        f"{assignment.day.value} slot {slot} for '{activity.id}'."
+                    )
+                    primary_avail_violation_reported = True
+
+            for _, add_res_id, add_res in additional_resources:
+                if day_slot not in resource_avail_map[add_res_id]:
+                    if add_res_id not in add_avail_reported:
+                        errors.append(
+                            f"Additional resource '{add_res.name}' is unavailable on "
+                            f"{assignment.day.value} slot {slot} for '{activity.id}'."
+                        )
+                        add_avail_reported.add(add_res_id)
+
+            if person is not None:
+                p_key = (person.id, assignment.day, slot)
+                if p_key in person_slots:
+                    other_id = person_slots[p_key]
+                    errors.append(
+                        f"Instructor overlap for '{person.name}' on {assignment.day.value} slot {slot}: "
+                        f"'{other_id}' and '{activity.id}'."
+                    )
+                else:
+                    person_slots[p_key] = activity.id
+
+            if group is not None:
+                g_key = (group.id, assignment.day, slot)
+                if g_key in group_slots:
+                    other_id = group_slots[g_key]
+                    errors.append(
+                        f"Student group overlap for '{group.name}' on {assignment.day.value} slot {slot}: "
+                        f"'{other_id}' and '{activity.id}'."
+                    )
+                else:
+                    group_slots[g_key] = activity.id
+
+            # Check overlaps across primary room AND all additional equipment resources.
+            all_res_objs: list[tuple[str, str]] = []
+            if primary_resource is not None:
+                all_res_objs.append((primary_resource.id, primary_resource.name))
+            for _, add_res_id, add_res in additional_resources:
+                all_res_objs.append((add_res_id, add_res.name))
+
+            for res_id, res_name in all_res_objs:
+                r_key = (res_id, assignment.day, slot)
+                if r_key in resource_slots:
+                    other_id = resource_slots[r_key]
+                    if other_id != activity.id:
+                        errors.append(
+                            f"Resource overlap for '{res_name}' on {assignment.day.value} slot {slot}: "
+                            f"'{other_id}' and '{activity.id}'."
+                        )
+                else:
+                    resource_slots[r_key] = activity.id
+
+    if affected_activity_ids is not None:
+        resolved_affected = set(affected_activity_ids)
+    elif operation == OperationType.REPAIR:
+        resolved_affected = detect_affected_activity_ids(baseline_state, extra_unavailability)
+        if (
+            isinstance(extra_unavailability, RepairScheduleRequest)
+            and extra_unavailability.affected_activity_ids
+        ):
+            resolved_affected |= set(extra_unavailability.affected_activity_ids)
+    else:
+        resolved_affected = set()
+
+    _check_preservation_policy(
+        baseline_state=baseline_state,
+        candidate_state=candidate_state,
+        operation=operation,
+        allow_move_others=allow_move_others,
+        target_activity_id=target_activity_id,
+        affected_ids=resolved_affected,
+        has_disruption=has_disruption,
+        update_request=update_request,
+        required_days=required_days,
+        required_start_slots=required_start_slots,
+        errors=errors,
+        warnings=warnings,
+    )
+
+    return ValidationResult(
+        passed=len(errors) == 0,
+        errors=errors,
+        warnings=warnings,
+        checked_constraints=list(CHECKED_CONSTRAINTS),
+    )

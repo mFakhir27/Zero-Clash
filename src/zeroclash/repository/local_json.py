@@ -1,0 +1,337 @@
+"""Local JSON file repository supporting development without Google Cloud credentials."""
+
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import tempfile
+import threading
+
+from pydantic import BaseModel, Field
+
+from zeroclash.domain.exceptions import (
+    EntityNotFoundError,
+    ScheduleValidationError,
+    StaleProposalError,
+)
+from zeroclash.domain.models import (
+    ChangeHistoryEntry,
+    OperationType,
+    ProposalStatus,
+    ScheduleProposal,
+    ScheduleState,
+    compute_repair_context_fingerprint,
+    compute_schedule_state_fingerprint,
+    verify_sha256_fingerprint,
+)
+from zeroclash.repository.base import ScheduleRepository
+
+
+class _LocalStoreDocument(BaseModel):
+    """On-disk JSON structure storing active schedule, proposals, and change history."""
+
+    active_schedule: ScheduleState
+    proposals: dict[str, ScheduleProposal] = Field(default_factory=dict)
+    history: list[ChangeHistoryEntry] = Field(default_factory=list)
+
+
+class LocalJsonRepository(ScheduleRepository):
+    """Thread-safe local JSON persistence implementing ScheduleRepository."""
+
+    def __init__(self, file_path: Path | str) -> None:
+        self.file_path = Path(file_path)
+        self._lock = threading.RLock()
+
+    def _read_store(self) -> _LocalStoreDocument:
+        """Load and validate the JSON store from disk."""
+        if not self.file_path.exists():
+            raise EntityNotFoundError("schedule_store", str(self.file_path))
+        raw_text = self.file_path.read_text(encoding="utf-8")
+        if not raw_text.strip():
+            raise EntityNotFoundError("schedule_store", str(self.file_path))
+        return _LocalStoreDocument.model_validate_json(raw_text)
+
+    def _write_store_atomic(self, document: _LocalStoreDocument) -> None:
+        """Write JSON safely via a same-directory temporary file and atomic replace."""
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = document.model_dump_json(indent=2)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.file_path.parent),
+            prefix=f".{self.file_path.stem}_",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.file_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def initialize_if_empty(self, seed_state: ScheduleState) -> ScheduleState:
+        """Initialize the local JSON store from seed_state only if missing or empty."""
+        with self._lock:
+            if self.file_path.exists() and self.file_path.read_text(encoding="utf-8").strip():
+                return self._read_store().active_schedule.model_copy(deep=True)
+
+            initial_state = seed_state.model_copy(
+                deep=True,
+                update={"revision_number": 1, "updated_at": datetime.now(timezone.utc)},
+            )
+            doc = _LocalStoreDocument(
+                active_schedule=initial_state,
+                proposals={},
+                history=[
+                    ChangeHistoryEntry(
+                        revision_number=1,
+                        timestamp=initial_state.updated_at,
+                        operation="SEED",
+                        actor="system",
+                        summary="Initialized baseline schedule.",
+                        moved_activity_ids=[],
+                    )
+                ],
+            )
+            self._write_store_atomic(doc)
+            return initial_state.model_copy(deep=True)
+
+    def reset_to_seed(
+        self,
+        seed_state: ScheduleState,
+        actor: str = "human",
+    ) -> ScheduleState:
+        """Reset active schedule to revision 1, mark pending proposals stale, and record reset."""
+        with self._lock:
+            now = datetime.now(timezone.utc)
+            existing_proposals: dict[str, ScheduleProposal] = {}
+            if self.file_path.exists() and self.file_path.read_text(encoding="utf-8").strip():
+                existing_doc = self._read_store()
+                for prop_id, prop in existing_doc.proposals.items():
+                    if prop.status == ProposalStatus.PENDING:
+                        existing_proposals[prop_id] = prop.model_copy(
+                            update={"status": ProposalStatus.STALE, "resolved_at": now}
+                        )
+                    else:
+                        existing_proposals[prop_id] = prop
+
+            reset_state = seed_state.model_copy(
+                deep=True,
+                update={"revision_number": 1, "updated_at": now},
+            )
+            doc = _LocalStoreDocument(
+                active_schedule=reset_state,
+                proposals=existing_proposals,
+                history=[
+                    ChangeHistoryEntry(
+                        revision_number=1,
+                        timestamp=now,
+                        operation="RESET",
+                        actor=actor,
+                        summary="Reset schedule to baseline demonstration seed.",
+                        moved_activity_ids=[],
+                    )
+                ],
+            )
+            self._write_store_atomic(doc)
+            return reset_state.model_copy(deep=True)
+
+    def get_active_schedule(self) -> ScheduleState:
+        """Return the currently committed ScheduleState."""
+        with self._lock:
+            return self._read_store().active_schedule.model_copy(deep=True)
+
+    def save_proposal(self, proposal: ScheduleProposal) -> ScheduleProposal:
+        """Store a proposal in the local JSON repository."""
+        with self._lock:
+            doc = self._read_store()
+            stored = proposal.model_copy(deep=True)
+            doc.proposals[stored.proposal_id] = stored
+            self._write_store_atomic(doc)
+            return stored.model_copy(deep=True)
+
+    def get_proposal(self, proposal_id: str) -> ScheduleProposal:
+        """Return a proposal by ID or raise EntityNotFoundError."""
+        with self._lock:
+            doc = self._read_store()
+            proposal = doc.proposals.get(proposal_id)
+            if proposal is None:
+                raise EntityNotFoundError("proposal", proposal_id)
+            return proposal.model_copy(deep=True)
+
+    def commit_proposal(
+        self,
+        proposal_id: str,
+        actor: str = "human",
+    ) -> ScheduleState:
+        """Commit a validated pending proposal if active revision matches base_revision."""
+        with self._lock:
+            doc = self._read_store()
+            proposal = doc.proposals.get(proposal_id)
+            if proposal is None:
+                raise EntityNotFoundError("proposal", proposal_id)
+
+            active_revision = doc.active_schedule.revision_number
+            now = datetime.now(timezone.utc)
+
+            if proposal.status == ProposalStatus.STALE:
+                raise StaleProposalError(
+                    proposal_id=proposal_id,
+                    expected_revision=proposal.base_revision,
+                    actual_revision=active_revision,
+                )
+
+            if proposal.status != ProposalStatus.PENDING:
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal_id}' cannot be committed from status "
+                        f"'{proposal.status.value}'."
+                    ]
+                )
+
+            if proposal.base_revision != active_revision:
+                doc.proposals[proposal_id] = proposal.model_copy(
+                    update={"status": ProposalStatus.STALE, "resolved_at": now}
+                )
+                self._write_store_atomic(doc)
+                raise StaleProposalError(
+                    proposal_id=proposal_id,
+                    expected_revision=proposal.base_revision,
+                    actual_revision=active_revision,
+                )
+
+            if not proposal.validation_passed or proposal.validation_errors:
+                raise ScheduleValidationError(
+                    proposal.validation_errors
+                    or ["Proposal must pass independent deterministic validation before commit."]
+                )
+
+            expected_state_hash = compute_schedule_state_fingerprint(proposal.proposed_state)
+            if (
+                not proposal.validated_state_hash
+                or not proposal.validated_state_hash.strip()
+            ):
+                if proposal.operation in (
+                    OperationType.ADD,
+                    OperationType.UPDATE,
+                    OperationType.REPAIR,
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' lacks the required integrity fingerprint "
+                            "and must be recreated before it can be committed."
+                        ]
+                    )
+            elif not verify_sha256_fingerprint(
+                proposal.validated_state_hash, expected_state_hash
+            ):
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal_id}' failed integrity check: "
+                        "stored proposed_state does not match the validated fingerprint."
+                    ]
+                )
+
+            if proposal.operation == OperationType.REPAIR:
+                if proposal.repair_context is None:
+                    raise ScheduleValidationError(
+                        [
+                            f"REPAIR proposal '{proposal_id}' is missing required repair_context "
+                            "and must be recreated before commit."
+                        ]
+                    )
+                if (
+                    not proposal.validated_context_hash
+                    or not proposal.validated_context_hash.strip()
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' lacks the required repair-context integrity "
+                            "fingerprint and must be recreated before it can be committed."
+                        ]
+                    )
+                expected_ctx_hash = compute_repair_context_fingerprint(proposal.repair_context)
+                if not verify_sha256_fingerprint(
+                    proposal.validated_context_hash, expected_ctx_hash
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' failed repair-context integrity check: "
+                            "stored repair_context does not match the validated context fingerprint."
+                        ]
+                    )
+                if sorted(proposal.affected_activity_ids) != sorted(
+                    proposal.repair_context.resolved_affected_activity_ids
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' failed repair-context integrity check: "
+                            "affected_activity_ids do not match repair_context."
+                        ]
+                    )
+
+            new_revision = active_revision + 1
+            committed_state = proposal.proposed_state.model_copy(
+                deep=True,
+                update={"revision_number": new_revision, "updated_at": now},
+            )
+            doc.active_schedule = committed_state
+            doc.proposals[proposal_id] = proposal.model_copy(
+                update={"status": ProposalStatus.APPROVED, "resolved_at": now}
+            )
+
+            # Mark any remaining pending proposals built against older revisions as stale.
+            for other_id, other_prop in list(doc.proposals.items()):
+                if (
+                    other_id != proposal_id
+                    and other_prop.status == ProposalStatus.PENDING
+                    and other_prop.base_revision != new_revision
+                ):
+                    doc.proposals[other_id] = other_prop.model_copy(
+                        update={"status": ProposalStatus.STALE, "resolved_at": now}
+                    )
+
+            doc.history.append(
+                ChangeHistoryEntry(
+                    revision_number=new_revision,
+                    timestamp=now,
+                    operation=proposal.operation,
+                    actor=actor,
+                    summary=proposal.summary,
+                    proposal_id=proposal.proposal_id,
+                    moved_activity_ids=list(proposal.moved_activity_ids),
+                )
+            )
+            self._write_store_atomic(doc)
+            return committed_state.model_copy(deep=True)
+
+    def reject_proposal(self, proposal_id: str) -> ScheduleProposal:
+        """Mark a pending proposal as REJECTED without changing active schedule."""
+        with self._lock:
+            doc = self._read_store()
+            proposal = doc.proposals.get(proposal_id)
+            if proposal is None:
+                raise EntityNotFoundError("proposal", proposal_id)
+
+            if proposal.status != ProposalStatus.PENDING:
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal_id}' cannot be rejected from status "
+                        f"'{proposal.status.value}'."
+                    ]
+                )
+
+            rejected = proposal.model_copy(
+                update={"status": ProposalStatus.REJECTED, "resolved_at": datetime.now(timezone.utc)}
+            )
+            doc.proposals[proposal_id] = rejected
+            self._write_store_atomic(doc)
+            return rejected.model_copy(deep=True)
+
+    def list_history(self) -> list[ChangeHistoryEntry]:
+        """Return change history entries sorted by chronological insertion."""
+        with self._lock:
+            doc = self._read_store()
+            return [entry.model_copy(deep=True) for entry in doc.history]
