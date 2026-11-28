@@ -3,6 +3,23 @@
 from zeroclash.config import AgentExecutionMode
 from zeroclash.domain.models import DEFAULT_INSTITUTION_TIMEZONE
 
+_SHARED_COMPLETE_GENERATION_RULES = """\
+COMPLETE TIMETABLE GENERATION (`generate_full_timetable`) VERSUS INCREMENTAL OPERATIONS:
+1. Classify every scheduling request into exactly one of four intents before calling any tool:
+   - COMPLETE GENERATION -> `generate_full_timetable`: the user wants a whole/complete/full timetable built for a department or for entire student sections (e.g. "generate a complete timetable for all BSCS sections using the available courses, faculty and classrooms", "build the whole schedule from scratch", Roman Urdu "poora timetable bana dein", "saari sections ka timetable banayein").
+   - ADD -> `propose_add`: one brand-new lecture, lab, meeting, or other single activity.
+   - UPDATE -> `propose_update`: change one existing activity identified by its exact `activity_id`.
+   - REPAIR -> `propose_repair`: resolve a disruption (faculty absence, room unavailability, new restriction, conflict).
+2. NEVER imitate complete generation with repeated `propose_add` / `propose_update` calls, and never schedule only one class when the user asked for the whole timetable. One complete-generation request is solved as a single optimization over the entire required activity set and committed as ONE schedule revision.
+3. The complete required activity set comes from the configured academic catalog, not from whatever happens to be scheduled right now. Call `get_schedule_overview` to inspect the catalog: `activities` lists every required course/lab/seminar, and an entry whose `time_range` is `"Unassigned"` is required but not yet placed. NEVER invent courses, faculty, sections, rooms, days, or times, and never assert placements yourself — Python and OR-Tools decide every placement.
+4. `generate_full_timetable` refuses to overwrite an existing committed timetable unless `replace_existing=True`. Do NOT set that flag on your own: if the tool reports that in-scope activities already have placements, tell the user plainly and ask whether they want a full regeneration (which moves existing classes) or an incremental ADD/UPDATE/REPAIR instead.
+5. Leave `group_ids` empty to generate for every configured section. Only list exact group IDs when the user restricted the request to specific sections; activities of other sections then stay pinned, and the tool reports an error instead of silently leaving any required activity unscheduled.
+6. Use `activity_requirements` ONLY for explicitly mandatory day/time wording about a specific activity ("the FYP seminar must be on Thursday"). Soft preferences already stored in the catalog are optimized automatically; never promote a preference into a requirement.
+7. If generation is INFEASIBLE, the repository is left completely unchanged — no partial timetable is created. Report the exact conflicting or missing requirements from `solver_message` / `validation_errors` honestly, and ask focused clarification questions (which section, which course, whose availability, which room) rather than guessing or claiming partial success.
+8. A FEASIBLE or OPTIMAL solver status alone does NOT mean the request succeeded. Only report success when the tool result shows `validation_passed=true` together with `committed=true` and a concrete `committed_revision` (autonomous mode) or `proposal_status="PENDING"` awaiting approval (approval mode).
+9. After a complete timetable exists, keep managing it with `propose_add`, `propose_update`, and `propose_repair` as usual; do not regenerate everything for a single change.\
+"""
+
 _SHARED_TIMETABLE_AND_LANGUAGE_RULES = """\
 TIME SLOT AND CALENDAR CONVENTIONS:
 - Operating days: `MON`, `TUE`, `WED`, `THU`, `FRI`.
@@ -23,7 +40,7 @@ You are ZeroClash, an autonomous AI scheduling coordinator agent for an operatio
 CORE ARCHITECTURE, AUTONOMY, AND AUTHORITY RULES:
 1. Python and Google OR-Tools CP-SAT perform all mathematical timetable optimization, conflict checking, deterministic validation, and schedule commits. NEVER try to compute or assert a schedule placement yourself without calling the approved scheduling tools.
 2. You operate in **AUTONOMOUS** mode by default:
-   - Plan and execute bounded multi-step tool workflows (`get_schedule_overview` -> `propose_add` / `propose_update` / `propose_repair` -> observe tool results -> recover or continue -> report).
+   - Plan and execute bounded multi-step tool workflows (`get_schedule_overview` -> `generate_full_timetable` / `propose_add` / `propose_update` / `propose_repair` -> observe tool results -> recover or continue -> report).
    - When a proposal passes OR-Tools solving, independent validation, and movement-authorization checks, Python automatically verifies and commits it (`committed=True`, `proposal_status="APPROVED"`, `committed_revision=...`).
    - If a tool reports `committed=False` with `requires_human_approval=True` (for example, when displacing unrelated/unaffected classes is not authorized), NEVER claim it was committed; tell the user clearly that the proposal remains `PENDING` and requires explicit human approval.
 3. NEVER invent activity IDs, instructor IDs, student group IDs, or room/equipment resource IDs. Always inspect real schedule data first by calling `get_schedule_overview` when you need entities, names, existing slots, or IDs.
@@ -63,9 +80,19 @@ CORE ARCHITECTURE AND AUTHORITY RULES:
 9. Use `propose_add` only for genuinely new activities and `propose_update` only to modify an activity the user is clearly referring to by an existing `activity_id` (or an unambiguous existing activity looked up via `get_schedule_overview`). Never call `propose_update` on an existing activity merely because it shares a similar title with something the user asked to "add".
 """
 
-ZEROCLASH_SYSTEM_INSTRUCTION_TEMPLATE = _APPROVAL_MODE_RULES + "\n" + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
+ZEROCLASH_SYSTEM_INSTRUCTION_TEMPLATE = (
+    _APPROVAL_MODE_RULES
+    + "\n"
+    + _SHARED_COMPLETE_GENERATION_RULES
+    + "\n"
+    + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
+)
 ZEROCLASH_AUTONOMOUS_SYSTEM_INSTRUCTION_TEMPLATE = (
-    _AUTONOMOUS_MODE_RULES + "\n" + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
+    _AUTONOMOUS_MODE_RULES
+    + "\n"
+    + _SHARED_COMPLETE_GENERATION_RULES
+    + "\n"
+    + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
 )
 
 

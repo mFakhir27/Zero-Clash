@@ -14,11 +14,13 @@ from zeroclash.domain.models import (
     SLOTS_PER_DAY,
     Activity,
     EntityUnavailability,
+    GenerationProposalContext,
     OperationType,
     ProposalStatus,
     RepairProposalContext,
     ScheduleProposal,
     ScheduleState,
+    compute_generation_context_fingerprint,
     compute_repair_context_fingerprint,
     compute_schedule_state_fingerprint,
     is_additional_resource_compatible,
@@ -28,6 +30,7 @@ from zeroclash.domain.models import (
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
+    GenerateTimetableRequest,
     RepairScheduleRequest,
     UpdateActivityRequest,
 )
@@ -60,11 +63,13 @@ class SchedulerService:
         solver_fn: Callable[..., SolverResult] = solve_schedule,
         validator_fn: Callable[..., ValidationResult] = validate_schedule,
         solver_timeout_seconds: float = 5.0,
+        generation_timeout_seconds: float = 30.0,
     ) -> None:
         self.repository = repository
         self.solver_fn = solver_fn
         self.validator_fn = validator_fn
         self.solver_timeout_seconds = solver_timeout_seconds
+        self.generation_timeout_seconds = generation_timeout_seconds
 
     def _validate_activity_references(
         self,
@@ -772,6 +777,324 @@ class SchedulerService:
         )
         return self.repository.save_proposal(proposal)
 
+    def _report_missing_generation_inputs(
+        self,
+        active_state: ScheduleState,
+        scoped_activities: list[Activity],
+    ) -> None:
+        """Raise a clarification error when mandatory generation input data is absent.
+
+        Complete generation never invents academic requirements. If the configured
+        department data lacks something the solver genuinely needs (faculty or section
+        availability, or any room that can physically host an activity), say exactly
+        what is missing instead of returning an opaque INFEASIBLE result.
+        """
+        people_by_id = {p.id: p for p in active_state.people}
+        groups_by_id = {g.id: g for g in active_state.groups}
+        missing: list[str] = []
+
+        for activity in scoped_activities:
+            person = people_by_id.get(activity.person_id)
+            group = groups_by_id.get(activity.group_id)
+            if person is not None and not person.availability:
+                msg = (
+                    f"Faculty member '{person.name}' ({person.id}) has no availability windows "
+                    f"configured, which is required to schedule '{activity.title}'."
+                )
+                if msg not in missing:
+                    missing.append(msg)
+            if group is not None and not group.availability:
+                msg = (
+                    f"Student section '{group.name}' ({group.id}) has no availability windows "
+                    f"configured, which is required to schedule '{activity.title}'."
+                )
+                if msg not in missing:
+                    missing.append(msg)
+            if group is not None and not any(
+                is_primary_resource_compatible(
+                    res, activity.required_resource_type, group.size
+                )
+                for res in active_state.resources
+            ):
+                missing.append(
+                    f"No room of type '{activity.required_resource_type.value}' with capacity "
+                    f">= {group.size} exists for '{activity.title}' ({activity.id}, section "
+                    f"'{group.name}')."
+                )
+            for add_type in activity.additional_resource_types:
+                if not any(
+                    is_additional_resource_compatible(res, (add_type,))
+                    for res in active_state.resources
+                ):
+                    missing.append(
+                        f"No '{add_type.value}' resource exists for required activity "
+                        f"'{activity.title}' ({activity.id})."
+                    )
+
+        if missing:
+            raise ScheduleValidationError(
+                [
+                    "Complete timetable generation cannot proceed because mandatory academic "
+                    "or resource data is missing. Please provide the following before "
+                    "generating: " + " ".join(missing)
+                ]
+            )
+
+    def _resolve_generation_scope(
+        self,
+        request: GenerateTimetableRequest,
+        active_state: ScheduleState,
+    ) -> tuple[list[Activity], list[str], list[str]]:
+        """Resolve the complete required activity set, the in-scope IDs, and locked IDs.
+
+        Returns `(scoped_activities, scoped_ids, locked_ids)` where `locked_ids` are
+        out-of-scope activities pinned to their already-committed placement.
+        """
+        if not active_state.activities:
+            raise ScheduleValidationError(
+                [
+                    "The academic catalog contains no activities, so there is nothing to "
+                    "generate. Add the required courses, labs, and seminars to the department "
+                    "data first."
+                ]
+            )
+
+        groups_by_id = {g.id: g for g in active_state.groups}
+        for group_id in request.group_ids:
+            if group_id not in groups_by_id:
+                raise EntityNotFoundError("group", group_id)
+
+        activities_by_id = {a.id: a for a in active_state.activities}
+        for req in request.activity_requirements:
+            if req.activity_id not in activities_by_id:
+                raise EntityNotFoundError("activity", req.activity_id)
+
+        if request.group_ids:
+            selected_groups = set(request.group_ids)
+            scoped_activities = [
+                a for a in active_state.activities if a.group_id in selected_groups
+            ]
+            if not scoped_activities:
+                raise ScheduleValidationError(
+                    [
+                        "No required activities exist for the requested student section(s) "
+                        f"{sorted(selected_groups)}; nothing to generate."
+                    ]
+                )
+        else:
+            scoped_activities = list(active_state.activities)
+
+        scoped_ids = [a.id for a in scoped_activities]
+        scoped_id_set = set(scoped_ids)
+        assigned_ids = {a.activity_id for a in active_state.assignments}
+
+        for req in request.activity_requirements:
+            if req.activity_id not in scoped_id_set:
+                raise ScheduleValidationError(
+                    [
+                        f"Explicit day/time requirement targets activity '{req.activity_id}', "
+                        "which is outside the requested generation scope. Include its student "
+                        "section in group_ids, or drop the requirement."
+                    ]
+                )
+
+        out_of_scope_unscheduled = sorted(
+            a.id
+            for a in active_state.activities
+            if a.id not in scoped_id_set and a.id not in assigned_ids
+        )
+        if out_of_scope_unscheduled:
+            raise ScheduleValidationError(
+                [
+                    "Required activity(s) "
+                    f"{out_of_scope_unscheduled} are still unscheduled but fall outside the "
+                    "requested generation scope, so generating now would silently leave them "
+                    "out. Generate for all sections, or include their section(s) in group_ids."
+                ]
+            )
+
+        in_scope_already_scheduled = sorted(scoped_id_set & assigned_ids)
+        if in_scope_already_scheduled and not request.replace_existing:
+            raise ScheduleValidationError(
+                [
+                    f"{len(in_scope_already_scheduled)} activity(s) in the requested scope "
+                    f"already have a committed timetable placement ({in_scope_already_scheduled}). "
+                    "Complete generation will not overwrite an existing valid timetable. Confirm "
+                    "regeneration explicitly with replace_existing=True, or use propose_add / "
+                    "propose_update / propose_repair for incremental changes."
+                ]
+            )
+
+        locked_ids = sorted(
+            a.id
+            for a in active_state.activities
+            if a.id not in scoped_id_set and a.id in assigned_ids
+        )
+        return scoped_activities, scoped_ids, locked_ids
+
+    def generate_full_timetable(
+        self,
+        request: GenerateTimetableRequest,
+    ) -> ScheduleProposal:
+        """Generate ONE complete validated timetable for the entire required activity set.
+
+        All required activities are solved together in a single OR-Tools CP-SAT
+        optimization, then the whole resulting schedule is independently validated
+        before a single atomic revision can be committed. An existing valid timetable is
+        never overwritten unless `replace_existing=True`.
+        """
+        if not isinstance(request, GenerateTimetableRequest):
+            raise ScheduleValidationError(
+                ["Complete generation requires a valid GenerateTimetableRequest object."]
+            )
+
+        active_state = self.repository.get_active_schedule()
+        scoped_activities, scoped_ids, locked_ids = self._resolve_generation_scope(
+            request, active_state
+        )
+
+        for activity in active_state.activities:
+            self._validate_activity_references(activity, active_state)
+        self._report_missing_generation_inputs(active_state, scoped_activities)
+
+        required_days_by_activity = {
+            req.activity_id: set(req.required_days)
+            for req in request.activity_requirements
+            if req.required_days
+        }
+        required_start_slots_by_activity = {
+            req.activity_id: set(req.required_start_slots)
+            for req in request.activity_requirements
+            if req.required_start_slots
+        }
+
+        baseline_map = {a.activity_id: a for a in active_state.assignments}
+        required_activity_ids = sorted(a.id for a in active_state.activities)
+        scope_label = (
+            f"section(s) {sorted(request.group_ids)}"
+            if request.group_ids
+            else "all configured sections"
+        )
+
+        solver_result = self.solver_fn(
+            active_state.model_copy(deep=True),
+            operation=OperationType.GENERATE,
+            locked_activity_ids=set(locked_ids),
+            allow_move_others=False,
+            baseline_assignments=baseline_map,
+            timeout_seconds=self.generation_timeout_seconds,
+            required_days_by_activity=required_days_by_activity,
+            required_start_slots_by_activity=required_start_slots_by_activity,
+        )
+
+        if solver_result.status not in (
+            SolverOutcomeStatus.OPTIMAL,
+            SolverOutcomeStatus.FEASIBLE,
+        ):
+            reason = solver_result.message or (
+                f"Solver ended with status {solver_result.status.value}."
+            )
+            if solver_result.status == SolverOutcomeStatus.INFEASIBLE and locked_ids:
+                reason = (
+                    f"{reason} (Out-of-scope activities {locked_ids} were pinned to their "
+                    "committed placements; widening the generation scope may help.)"
+                )
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.GENERATE,
+                summary=(
+                    f"Cannot generate a complete timetable for {scope_label} "
+                    f"({len(scoped_ids)} required activity(s)): {reason}"
+                ),
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=[reason],
+            )
+
+        candidate_state = active_state.model_copy(
+            deep=True,
+            update={"assignments": solver_result.assignments},
+        )
+
+        validation = self.validator_fn(
+            baseline_state=active_state,
+            candidate_state=candidate_state,
+            operation=OperationType.GENERATE,
+            allow_move_others=False,
+            locked_activity_ids=set(locked_ids),
+            required_days_by_activity=required_days_by_activity,
+            required_start_slots_by_activity=required_start_slots_by_activity,
+        )
+        diff_report = compute_schedule_diff(active_state, candidate_state)
+
+        combined_errors = list(validation.errors)
+        scheduled_ids = {a.activity_id for a in candidate_state.assignments}
+        required_activity_ids_set = set(required_activity_ids)
+        unscheduled = sorted(required_activity_ids_set - scheduled_ids)
+        if unscheduled:
+            combined_errors.append(
+                "GENERATE policy violation: required activity(s) left unscheduled: "
+                f"{unscheduled}."
+            )
+        orphan_assignments = sorted(scheduled_ids - required_activity_ids_set)
+        if orphan_assignments:
+            combined_errors.append(
+                "GENERATE policy violation: assignment(s) produced for unknown activity(s): "
+                f"{orphan_assignments}."
+            )
+
+        if not validation.passed or combined_errors:
+            return self._build_rejected_unapprovable_proposal(
+                active_state=active_state,
+                operation=OperationType.GENERATE,
+                summary=(
+                    f"Proposed complete timetable for {scope_label} failed independent "
+                    "validation: " + "; ".join(combined_errors)
+                ),
+                solver_status=solver_result.status.value,
+                solver_message=solver_result.message,
+                solve_time_ms=solver_result.solve_time_ms,
+                errors=combined_errors,
+            )
+
+        generation_context = GenerationProposalContext(
+            reason=request.reason,
+            group_ids=list(request.group_ids),
+            replace_existing=request.replace_existing,
+            required_activity_ids=required_activity_ids,
+            scoped_activity_ids=sorted(scoped_ids),
+            locked_activity_ids=list(locked_ids),
+            activity_requirements=list(request.activity_requirements),
+        )
+
+        mode_label = "Regenerated" if request.replace_existing else "Generated"
+        summary = (
+            f"{mode_label} complete timetable for {scope_label}: "
+            f"{len(scoped_ids)} required activity(s) scheduled exactly once "
+            f"({len(locked_ids)} out-of-scope activity(s) preserved unchanged); "
+            f"solver={solver_result.status.value}."
+        )
+
+        proposal = ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=OperationType.GENERATE,
+            summary=summary,
+            proposed_state=candidate_state,
+            diffs=diff_report.items,
+            moved_activity_ids=diff_report.moved_activity_ids,
+            generation_context=generation_context,
+            solver_status=solver_result.status.value,
+            solver_message=solver_result.message,
+            solve_time_ms=solver_result.solve_time_ms,
+            validation_passed=True,
+            validation_errors=[],
+            validated_state_hash=compute_schedule_state_fingerprint(candidate_state),
+            validated_context_hash=compute_generation_context_fingerprint(generation_context),
+            status=ProposalStatus.PENDING,
+        )
+        return self.repository.save_proposal(proposal)
+
     def approve_proposal(
         self,
         proposal_id: str,
@@ -833,6 +1156,7 @@ class SchedulerService:
                 OperationType.ADD,
                 OperationType.UPDATE,
                 OperationType.REPAIR,
+                OperationType.GENERATE,
             ):
                 raise ScheduleValidationError(
                     [
@@ -917,6 +1241,84 @@ class SchedulerService:
                 raise ScheduleValidationError(
                     live_validation.errors
                     or ["Stored UPDATE proposal failed independent re-validation prior to commit."]
+                )
+        elif proposal.operation == OperationType.GENERATE:
+            if proposal.generation_context is None:
+                raise ScheduleValidationError(
+                    [
+                        f"GENERATE proposal '{proposal.proposal_id}' is missing stored "
+                        "generation_context and must be recreated before approval."
+                    ]
+                )
+            if (
+                not proposal.validated_context_hash
+                or not proposal.validated_context_hash.strip()
+            ):
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal.proposal_id}' lacks the required generation-context "
+                        "integrity fingerprint and must be recreated before it can be approved."
+                    ]
+                )
+            gen_ctx = proposal.generation_context
+            expected_gen_hash = compute_generation_context_fingerprint(gen_ctx)
+            if not verify_sha256_fingerprint(proposal.validated_context_hash, expected_gen_hash):
+                raise ScheduleValidationError(
+                    [
+                        f"Proposal '{proposal.proposal_id}' failed generation-context integrity "
+                        "check: stored generation_context does not match the validated "
+                        "context fingerprint."
+                    ]
+                )
+
+            live_required_ids = sorted(a.id for a in active_state.activities)
+            if live_required_ids != sorted(gen_ctx.required_activity_ids):
+                raise ScheduleValidationError(
+                    [
+                        "Stored GENERATE proposal no longer covers the live academic catalog: "
+                        "the required activity set changed after the proposal was validated."
+                    ]
+                )
+
+            live_assigned_ids = {a.activity_id for a in active_state.assignments}
+            scoped_set = set(gen_ctx.scoped_activity_ids)
+            if not gen_ctx.replace_existing and (scoped_set & live_assigned_ids):
+                raise ScheduleValidationError(
+                    [
+                        "Stored GENERATE proposal was created as an initial generation "
+                        "(replace_existing=False), but in-scope activity(s) "
+                        f"{sorted(scoped_set & live_assigned_ids)} now already have committed "
+                        "placements. Committing would overwrite an existing timetable."
+                    ]
+                )
+
+            live_diff = compute_schedule_diff(active_state, proposal.proposed_state)
+            if (
+                live_diff.items != proposal.diffs
+                or live_diff.moved_activity_ids != proposal.moved_activity_ids
+            ):
+                raise ScheduleValidationError(
+                    [
+                        "Stored GENERATE proposal candidate state no longer matches its "
+                        "validated diff."
+                    ]
+                )
+
+            live_validation = self.validator_fn(
+                baseline_state=active_state,
+                candidate_state=proposal.proposed_state,
+                operation=OperationType.GENERATE,
+                allow_move_others=False,
+                locked_activity_ids=set(gen_ctx.locked_activity_ids),
+                required_days_by_activity=gen_ctx.required_days_by_activity(),
+                required_start_slots_by_activity=gen_ctx.required_start_slots_by_activity(),
+            )
+            if not live_validation.passed or live_validation.errors:
+                raise ScheduleValidationError(
+                    live_validation.errors
+                    or [
+                        "Stored GENERATE proposal failed independent re-validation prior to commit."
+                    ]
                 )
         elif proposal.operation == OperationType.REPAIR:
             if proposal.repair_context is None:

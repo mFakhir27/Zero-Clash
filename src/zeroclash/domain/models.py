@@ -58,6 +58,7 @@ class OperationType(str, Enum):
     ADD = "ADD"
     UPDATE = "UPDATE"
     REPAIR = "REPAIR"
+    GENERATE = "GENERATE"
 
 
 class ProposalStatus(str, Enum):
@@ -120,6 +121,83 @@ class RepairProposalContext(BaseModel):
     explicit_affected_activity_ids: list[str] = Field(default_factory=list)
     resolved_affected_activity_ids: list[str] = Field(default_factory=list)
     allow_move_others: bool = False
+
+
+class ActivityTimeRequirement(BaseModel):
+    """An explicit mandatory day and/or start-slot requirement for one specific activity.
+
+    Used by complete timetable generation so an administrator can pin individual
+    activities ("the FYP seminar must be on Tuesday") without converting every
+    soft preference in the catalog into a hard constraint.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    activity_id: str = Field(min_length=1)
+    required_days: list[DayOfWeek] = Field(default_factory=list)
+    required_start_slots: list[int] = Field(default_factory=list)
+
+    @field_validator("activity_id")
+    @classmethod
+    def _strip_activity_id(cls, value: str) -> str:
+        """Reject whitespace-only activity identifiers."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(
+                "ActivityTimeRequirement.activity_id cannot be empty or whitespace only."
+            )
+        return cleaned
+
+    @field_validator("required_start_slots")
+    @classmethod
+    def _validate_required_slots(cls, slots: list[int]) -> list[int]:
+        """Ensure every mandatory start slot falls within operating hours."""
+        for slot in slots:
+            if not 0 <= slot < SLOTS_PER_DAY:
+                raise ValueError(
+                    f"required_start_slots values must be in [0, {SLOTS_PER_DAY - 1}], got {slot}."
+                )
+        return slots
+
+    @model_validator(mode="after")
+    def _require_at_least_one_constraint(self) -> "ActivityTimeRequirement":
+        """Reject a requirement entry that constrains nothing at all."""
+        if not self.required_days and not self.required_start_slots:
+            raise ValueError(
+                f"ActivityTimeRequirement for '{self.activity_id}' must specify at least one "
+                "required_days or required_start_slots value."
+            )
+        return self
+
+
+class GenerationProposalContext(BaseModel):
+    """Persisted scope and policy context used to re-validate a GENERATE proposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1)
+    group_ids: list[str] = Field(default_factory=list)
+    replace_existing: bool = False
+    required_activity_ids: list[str] = Field(default_factory=list)
+    scoped_activity_ids: list[str] = Field(default_factory=list)
+    locked_activity_ids: list[str] = Field(default_factory=list)
+    activity_requirements: list[ActivityTimeRequirement] = Field(default_factory=list)
+
+    def required_days_by_activity(self) -> dict[str, set["DayOfWeek"]]:
+        """Return mandatory day constraints keyed by activity ID."""
+        return {
+            req.activity_id: set(req.required_days)
+            for req in self.activity_requirements
+            if req.required_days
+        }
+
+    def required_start_slots_by_activity(self) -> dict[str, set[int]]:
+        """Return mandatory start-slot constraints keyed by activity ID."""
+        return {
+            req.activity_id: set(req.required_start_slots)
+            for req in self.activity_requirements
+            if req.required_start_slots
+        }
 
 
 class Person(BaseModel):
@@ -316,6 +394,7 @@ class ScheduleProposal(BaseModel):
     moved_activity_ids: list[str] = Field(default_factory=list)
     affected_activity_ids: list[str] = Field(default_factory=list)
     repair_context: RepairProposalContext | None = Field(default=None)
+    generation_context: GenerationProposalContext | None = Field(default=None)
     solver_status: str = Field(min_length=1)
     solver_message: str = ""
     solve_time_ms: float = 0.0
@@ -487,6 +566,11 @@ def compute_schedule_state_fingerprint(state: ScheduleState) -> str:
 
 def compute_repair_context_fingerprint(context: RepairProposalContext) -> str:
     """Return a deterministic SHA-256 hex fingerprint of a serialized RepairProposalContext."""
+    return _compute_canonical_model_hash(context)
+
+
+def compute_generation_context_fingerprint(context: GenerationProposalContext) -> str:
+    """Return a deterministic SHA-256 hex fingerprint of a serialized GenerationProposalContext."""
     return _compute_canonical_model_hash(context)
 
 

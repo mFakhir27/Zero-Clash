@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from zeroclash.domain.models import (
     SLOTS_PER_DAY,
+    ActivityTimeRequirement,
     DayOfWeek,
     EntityUnavailability,
     ResourceType,
@@ -230,6 +231,57 @@ class RepairScheduleRequest(BaseModel):
                 "unavailable_people, unavailable_resources, unavailable_groups, "
                 "or affected_activity_ids."
             )
+        return self
+
+
+class GenerateTimetableRequest(BaseModel):
+    """Request to generate one COMPLETE timetable for the configured academic activity set.
+
+    Every required activity in scope is scheduled together in a single OR-Tools
+    optimization. An existing valid timetable is never overwritten unless
+    `replace_existing=True` explicitly authorizes regeneration.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="Complete timetable generation", min_length=1)
+    group_ids: list[str] = Field(default_factory=list)
+    replace_existing: bool = False
+    activity_requirements: list[ActivityTimeRequirement] = Field(default_factory=list)
+
+    @field_validator("reason")
+    @classmethod
+    def _strip_reason(cls, value: str) -> str:
+        """Reject whitespace-only generation reasons."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(
+                "GenerateTimetableRequest.reason cannot be empty or whitespace only."
+            )
+        return cleaned
+
+    @field_validator("group_ids")
+    @classmethod
+    def _strip_group_ids(cls, values: list[str]) -> list[str]:
+        """Strip and deduplicate requested student group IDs, rejecting blanks."""
+        cleaned_list: list[str] = []
+        for item in values:
+            cleaned = item.strip()
+            if not cleaned:
+                raise ValueError("group_ids cannot contain empty strings.")
+            cleaned_list.append(cleaned)
+        return _dedupe_preserve_order(cleaned_list)
+
+    @model_validator(mode="after")
+    def _validate_unique_activity_requirements(self) -> "GenerateTimetableRequest":
+        """Reject duplicate activity_requirements entries for the same activity."""
+        seen: set[str] = set()
+        for req in self.activity_requirements:
+            if req.activity_id in seen:
+                raise ValueError(
+                    f"Duplicate activity_requirements entry for activity '{req.activity_id}'."
+                )
+            seen.add(req.activity_id)
         return self
 
 

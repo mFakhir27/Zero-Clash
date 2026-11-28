@@ -116,6 +116,18 @@ def _resolve_operation_policy(
         # ADD never moves any pre-existing scheduled activity regardless of allow_move_others.
         return set(baseline_map.keys()), set(baseline_map.keys()), set(), None
 
+    if operation == OperationType.GENERATE:
+        # Complete generation solves every activity in `state` together. Out-of-scope
+        # activities are passed in `locked_activity_ids` and stay pinned to their baseline
+        # placement; in-scope activities are placed freely so Stage 2 can optimize the
+        # whole timetable instead of inheriting the previous one.
+        locked = set(locked_activity_ids or ())
+        for act_id in locked:
+            if act_id not in activities_by_id:
+                raise EntityNotFoundError("activity", act_id)
+        tracked = locked & set(baseline_map.keys())
+        return locked, tracked, set(), None
+
     if operation == OperationType.UPDATE:
         if not target_activity_id or target_activity_id not in activities_by_id:
             raise EntityNotFoundError("activity", str(target_activity_id))
@@ -664,6 +676,8 @@ def solve_schedule(
     timeout_seconds: float = 5.0,
     required_days: Iterable[DayOfWeek] | None = None,
     required_start_slots: Iterable[int] | None = None,
+    required_days_by_activity: Mapping[str, Iterable[DayOfWeek]] | None = None,
+    required_start_slots_by_activity: Mapping[str, Iterable[int]] | None = None,
 ) -> SolverResult:
     """Solve schedule using hard constraints and two-stage lexicographic optimization.
 
@@ -672,6 +686,11 @@ def solve_schedule(
     request that unambiguously says "on Tuesday") and are enforced as a hard CP-SAT
     filter in both stages, so Stage 1 disruption minimization cannot keep an old
     placement that violates them.
+
+    `required_days_by_activity`/`required_start_slots_by_activity` express the same hard
+    requirements for several activities at once (used by complete timetable generation,
+    where there is no single target activity). Per-activity entries take precedence over
+    the single-target `required_days`/`required_start_slots` for the same activity.
     """
     wall_start = time.perf_counter()
     _validate_timezone_state(state)
@@ -694,6 +713,14 @@ def solve_schedule(
         if target_activity_id and required_start_slots_set
         else {}
     )
+    for act_id, days in (required_days_by_activity or {}).items():
+        day_set = set(days)
+        if day_set:
+            required_days_map[act_id] = day_set
+    for act_id, slots in (required_start_slots_by_activity or {}).items():
+        slot_set = set(slots)
+        if slot_set:
+            required_start_slots_map[act_id] = slot_set
 
     locked_ids, disruption_tracked_ids, affected_ids, early_result = _resolve_operation_policy(
         state=state,

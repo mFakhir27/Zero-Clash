@@ -25,6 +25,15 @@ class ScheduleRepository(ABC):
         """Reset the active schedule back to revision 1 seed state and mark pending proposals stale."""
 
     @abstractmethod
+    def reset_to_unscheduled_catalog(self, actor: str = "human") -> ScheduleState:
+        """Keep the academic catalog and all entities but clear every assignment.
+
+        Produces the "zero timetable, full catalog" starting point used to demonstrate
+        complete timetable generation without destroying the department's course,
+        faculty, section, or room definitions.
+        """
+
+    @abstractmethod
     def get_active_schedule(self) -> ScheduleState:
         """Return the currently active committed schedule state."""
 

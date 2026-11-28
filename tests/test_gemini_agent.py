@@ -13,6 +13,7 @@ from pydantic import ValidationError
 import pytest
 
 from zeroclash.agent import (
+    APPROVED_TOOL_NAMES,
     AgentSessionState,
     GeminiRetryPolicy,
     GeminiSchedulerAgent,
@@ -166,7 +167,7 @@ def test_basic_no_tool_turn_and_system_instruction_content(tmp_path: Path) -> No
 def test_interactions_manual_tool_loop_english_roman_urdu_and_mixed(tmp_path: Path) -> None:
     """Scenarios 18-22 & 48-50: Multi-round manual Interactions loop for English, Roman Urdu, and mixed turns."""
     def _english_add_handler(idx: int, req: dict[str, Any]) -> Interaction:
-        assert "tools" in req and len(req["tools"]) == 4
+        assert "tools" in req and len(req["tools"]) == len(APPROVED_TOOL_NAMES)
         if idx == 1:
             return _sdk_interaction(
                 interaction_id="int_1",

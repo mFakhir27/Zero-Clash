@@ -56,6 +56,9 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "institution_timezone_asia_karachi",
     "operation_preservation_policy",
     "explicit_required_day_slot_constraints_respected",
+    "generation_activity_catalog_preserved",
+    "generation_all_required_activities_scheduled_exactly_once",
+    "generation_out_of_scope_activities_preserved",
 )
 
 
@@ -155,12 +158,97 @@ def _check_preservation_policy(
     warnings: list[str],
     required_days: set[DayOfWeek] | None = None,
     required_start_slots: set[int] | None = None,
+    locked_activity_ids: set[str] | None = None,
+    required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
+    required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
 ) -> None:
     """Verify operation-specific preservation and permission rules."""
     base_activities = {a.id: a for a in baseline_state.activities}
     base_assignments = {a.activity_id: a for a in baseline_state.assignments}
     cand_activities = {a.id: a for a in candidate_state.activities}
     cand_assignments = {a.activity_id: a for a in candidate_state.assignments}
+
+    if operation == OperationType.GENERATE:
+        if allow_move_others:
+            warnings.append(
+                "allow_move_others is not used by GENERATE; generation scope is governed by "
+                "replace_existing and the out-of-scope locked activity set."
+            )
+
+        extra_added = set(cand_activities) - set(base_activities)
+        if extra_added:
+            errors.append(
+                f"GENERATE may not add new activities to the catalog: {sorted(extra_added)}."
+            )
+        missing = set(base_activities) - set(cand_activities)
+        if missing:
+            errors.append(
+                f"GENERATE removed required activities from the catalog: {sorted(missing)}."
+            )
+
+        if not cand_activities:
+            errors.append(
+                "GENERATE requires at least one required activity in the academic catalog."
+            )
+
+        for act_id, base_act in base_activities.items():
+            cand_act = cand_activities.get(act_id)
+            if cand_act is not None and cand_act.model_dump() != base_act.model_dump():
+                errors.append(
+                    f"GENERATE altered the definition of activity '{act_id}' ({base_act.title})."
+                )
+
+        # Every required activity must be scheduled exactly once.
+        assignment_counts: dict[str, int] = {}
+        for assignment in candidate_state.assignments:
+            assignment_counts[assignment.activity_id] = (
+                assignment_counts.get(assignment.activity_id, 0) + 1
+            )
+        for act_id, cand_act in cand_activities.items():
+            count = assignment_counts.get(act_id, 0)
+            if count != 1:
+                errors.append(
+                    f"GENERATE must schedule required activity '{act_id}' ({cand_act.title}) "
+                    f"exactly once, but it has {count} assignment(s)."
+                )
+
+        # Out-of-scope activities must keep their exact committed placement.
+        for act_id in sorted(locked_activity_ids or set()):
+            base_assign = base_assignments.get(act_id)
+            cand_assign = cand_assignments.get(act_id)
+            if base_assign is None:
+                errors.append(
+                    f"GENERATE treated activity '{act_id}' as out-of-scope/locked, but it has "
+                    "no committed baseline assignment to preserve."
+                )
+                continue
+            if cand_assign is None:
+                errors.append(
+                    f"GENERATE dropped the assignment of out-of-scope activity '{act_id}'."
+                )
+            elif cand_assign.placement_signature() != base_assign.placement_signature():
+                errors.append(
+                    f"GENERATE moved out-of-scope activity '{act_id}', which was not included "
+                    "in the requested generation scope."
+                )
+
+        for act_id in sorted(
+            set(required_days_by_activity or {}) | set(required_start_slots_by_activity or {})
+        ):
+            if act_id not in cand_activities:
+                errors.append(
+                    f"GENERATE received an explicit day/slot requirement for unknown "
+                    f"activity '{act_id}'."
+                )
+                continue
+            _check_required_placement(
+                candidate_state,
+                act_id,
+                (required_days_by_activity or {}).get(act_id),
+                (required_start_slots_by_activity or {}).get(act_id),
+                errors,
+            )
+        return
 
     if operation == OperationType.ADD:
         if allow_move_others:
@@ -384,6 +472,9 @@ def validate_schedule(
     update_request: UpdateActivityRequest | None = None,
     required_days: set[DayOfWeek] | None = None,
     required_start_slots: set[int] | None = None,
+    locked_activity_ids: set[str] | list[str] | None = None,
+    required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
+    required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
 ) -> ValidationResult:
     """Independently verify all hard scheduling constraints and operation policies."""
     errors: list[str] = []
@@ -668,6 +759,11 @@ def validate_schedule(
         update_request=update_request,
         required_days=required_days,
         required_start_slots=required_start_slots,
+        locked_activity_ids=(
+            set(locked_activity_ids) if locked_activity_ids is not None else None
+        ),
+        required_days_by_activity=required_days_by_activity,
+        required_start_slots_by_activity=required_start_slots_by_activity,
         errors=errors,
         warnings=warnings,
     )

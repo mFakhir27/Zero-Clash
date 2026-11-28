@@ -28,6 +28,7 @@ from zeroclash.domain.models import (
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
+    GenerateTimetableRequest,
     RepairScheduleRequest,
     UpdateActivityRequest,
 )
@@ -39,6 +40,7 @@ APPROVED_TOOL_NAMES: tuple[str, ...] = (
     "propose_add",
     "propose_update",
     "propose_repair",
+    "generate_full_timetable",
 )
 
 FORBIDDEN_MUTATION_TOOL_NAMES: frozenset[str] = frozenset(
@@ -51,7 +53,7 @@ FORBIDDEN_MUTATION_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 _MUTATING_TOOL_NAMES: frozenset[str] = frozenset(
-    {"propose_add", "propose_update", "propose_repair"}
+    {"propose_add", "propose_update", "propose_repair", "generate_full_timetable"}
 )
 
 
@@ -263,6 +265,33 @@ def build_tool_declarations() -> list[dict[str, Any]]:
             ),
             "parameters": _build_tool_parameters(RepairScheduleRequest),
         },
+        {
+            "type": "function",
+            "name": "generate_full_timetable",
+            "description": (
+                "Generate ONE COMPLETE timetable for the entire configured academic activity "
+                "set in a single OR-Tools optimization. Use this — never repeated propose_add "
+                "calls — whenever the user asks to generate/build/create a complete, whole, or "
+                "full timetable or schedule for a department or for whole student sections "
+                "(e.g. 'generate the complete timetable for all BSCS sections', Roman Urdu "
+                "'poora timetable bana dein'). Every required course, lab, and seminar already "
+                "defined in the department catalog is scheduled together exactly once, "
+                "respecting faculty/section/room availability, room type and capacity, class "
+                "durations, the Friday Jummah break, and all no-overlap rules. Leave group_ids "
+                "empty to cover every section, or list exact group IDs from "
+                "get_schedule_overview to regenerate only those sections (activities of other "
+                "sections then stay pinned to their committed placements). This tool NEVER "
+                "overwrites an existing timetable unless replace_existing=True is passed, so an "
+                "attempt to generate over a schedule that already exists fails with an explicit "
+                "message — relay that and ask the user to confirm regeneration instead of "
+                "setting replace_existing=True on your own. Use activity_requirements ONLY for "
+                "explicit mandatory day/time wording about a specific activity; soft preferences "
+                "already stored in the catalog are optimized automatically. Does NOT invent "
+                "courses, faculty, sections, or rooms: if mandatory data is missing the tool "
+                "reports exactly what is absent. Does NOT commit or approve the proposal itself."
+            ),
+            "parameters": _build_tool_parameters(GenerateTimetableRequest),
+        },
     ]
 
 
@@ -315,6 +344,30 @@ def _find_displaced_unrelated_activity_ids(
                 if item.change_type in ("MOVED", "REMOVED")
             }
             | set(diff.moved_activity_ids)
+        )
+
+    if proposal.operation == OperationType.GENERATE:
+        # Generation authorizes movement only inside its explicit scope: in-scope activities
+        # move because the administrator asked for (re)generation, while any out-of-scope
+        # activity that moved is unauthorized displacement.
+        scoped_ids = (
+            set(proposal.generation_context.scoped_activity_ids)
+            if proposal.generation_context is not None
+            else set()
+        )
+        diff = compute_schedule_diff(baseline_state, proposal.proposed_state)
+        return sorted(
+            {
+                item.activity_id
+                for item in diff.items
+                if item.activity_id not in scoped_ids
+                and (
+                    item.change_type in ("MOVED", "REMOVED")
+                    or item.day_time_changed
+                    or item.primary_resource_changed
+                    or item.additional_resources_changed
+                )
+            }
         )
 
     if proposal.operation == OperationType.UPDATE:
@@ -390,6 +443,10 @@ class AgentToolExecutor:
             "propose_add": (AddActivityRequest, self._handle_propose_add),
             "propose_update": (UpdateActivityRequest, self._handle_propose_update),
             "propose_repair": (RepairScheduleRequest, self._handle_propose_repair),
+            "generate_full_timetable": (
+                GenerateTimetableRequest,
+                self._handle_generate_full_timetable,
+            ),
         }
 
     def start_new_turn(
@@ -922,6 +979,13 @@ class AgentToolExecutor:
                 "group_count": len(payload.get("groups", [])),
                 "resource_count": len(payload.get("resources", [])),
             }
+        if tool_name == "generate_full_timetable":
+            return {
+                key: value
+                for key, value in payload.items()
+                if key
+                not in ("diff_summary", "generated_activity_ids", "preserved_out_of_scope_activity_ids")
+            }
         return payload
 
     def _handle_get_schedule_overview(self, _args: _GetScheduleOverviewArgs) -> dict[str, Any]:
@@ -1084,6 +1148,42 @@ class AgentToolExecutor:
             },
             "moved_unrelated_activity_ids": list(proposal.moved_activity_ids),
             "moved_unrelated_count": proposal.moved_non_target_count,
+            "diff_summary": [
+                d.summary for d in proposal.diffs if d.change_type != "UNCHANGED"
+            ],
+            "explanation": proposal.summary,
+            "_proposal_obj": proposal,
+        }
+
+    def _handle_generate_full_timetable(
+        self,
+        request: GenerateTimetableRequest,
+    ) -> dict[str, Any]:
+        """Execute SchedulerService.generate_full_timetable and format a compact summary."""
+        proposal = self.scheduler_service.generate_full_timetable(request)
+        is_pending = proposal.status == ProposalStatus.PENDING
+        ctx = proposal.generation_context
+        scoped_ids = list(ctx.scoped_activity_ids) if ctx is not None else []
+        locked_ids = list(ctx.locked_activity_ids) if ctx is not None else []
+        scheduled_ids = sorted(
+            {a.activity_id for a in proposal.proposed_state.assignments} & set(scoped_ids)
+        )
+        return {
+            "ok": is_pending,
+            "proposal_created": is_pending,
+            "proposal_id": proposal.proposal_id if is_pending else None,
+            "proposal_status": proposal.status.value,
+            "solver_status": proposal.solver_status,
+            "solver_message": proposal.solver_message,
+            "validation_passed": proposal.validation_passed,
+            "validation_errors": list(proposal.validation_errors),
+            "base_revision": proposal.base_revision,
+            "replace_existing": request.replace_existing,
+            "requested_group_ids": list(request.group_ids),
+            "required_activity_count": len(ctx.required_activity_ids) if ctx else 0,
+            "generated_activity_count": len(scheduled_ids),
+            "generated_activity_ids": scheduled_ids,
+            "preserved_out_of_scope_activity_ids": locked_ids,
             "diff_summary": [
                 d.summary for d in proposal.diffs if d.change_type != "UNCHANGED"
             ],

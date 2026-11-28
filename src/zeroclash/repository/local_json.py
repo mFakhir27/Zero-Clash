@@ -19,6 +19,7 @@ from zeroclash.domain.models import (
     ProposalStatus,
     ScheduleProposal,
     ScheduleState,
+    compute_generation_context_fingerprint,
     compute_repair_context_fingerprint,
     compute_schedule_state_fingerprint,
     verify_sha256_fingerprint,
@@ -138,6 +139,43 @@ class LocalJsonRepository(ScheduleRepository):
             self._write_store_atomic(doc)
             return reset_state.model_copy(deep=True)
 
+    def reset_to_unscheduled_catalog(self, actor: str = "human") -> ScheduleState:
+        """Clear all assignments at revision 1 while preserving the full academic catalog."""
+        with self._lock:
+            now = datetime.now(timezone.utc)
+            doc = self._read_store()
+
+            for prop_id, prop in list(doc.proposals.items()):
+                if prop.status == ProposalStatus.PENDING:
+                    doc.proposals[prop_id] = prop.model_copy(
+                        update={"status": ProposalStatus.STALE, "resolved_at": now}
+                    )
+
+            unscheduled_state = doc.active_schedule.model_copy(
+                deep=True,
+                update={
+                    "assignments": [],
+                    "revision_number": 1,
+                    "updated_at": now,
+                },
+            )
+            doc.active_schedule = unscheduled_state
+            doc.history = [
+                ChangeHistoryEntry(
+                    revision_number=1,
+                    timestamp=now,
+                    operation="RESET",
+                    actor=actor,
+                    summary=(
+                        f"Cleared all {len(unscheduled_state.activities)} activity assignment(s) "
+                        "while preserving the academic catalog for complete timetable generation."
+                    ),
+                    moved_activity_ids=[],
+                )
+            ]
+            self._write_store_atomic(doc)
+            return unscheduled_state.model_copy(deep=True)
+
     def get_active_schedule(self) -> ScheduleState:
         """Return the currently committed ScheduleState."""
         with self._lock:
@@ -217,6 +255,7 @@ class LocalJsonRepository(ScheduleRepository):
                     OperationType.ADD,
                     OperationType.UPDATE,
                     OperationType.REPAIR,
+                    OperationType.GENERATE,
                 ):
                     raise ScheduleValidationError(
                         [
@@ -269,6 +308,37 @@ class LocalJsonRepository(ScheduleRepository):
                         [
                             f"Proposal '{proposal_id}' failed repair-context integrity check: "
                             "affected_activity_ids do not match repair_context."
+                        ]
+                    )
+
+            if proposal.operation == OperationType.GENERATE:
+                if proposal.generation_context is None:
+                    raise ScheduleValidationError(
+                        [
+                            f"GENERATE proposal '{proposal_id}' is missing required "
+                            "generation_context and must be recreated before commit."
+                        ]
+                    )
+                if (
+                    not proposal.validated_context_hash
+                    or not proposal.validated_context_hash.strip()
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' lacks the required generation-context "
+                            "integrity fingerprint and must be recreated before it can be committed."
+                        ]
+                    )
+                expected_gen_hash = compute_generation_context_fingerprint(
+                    proposal.generation_context
+                )
+                if not verify_sha256_fingerprint(
+                    proposal.validated_context_hash, expected_gen_hash
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' failed generation-context integrity check: "
+                            "stored generation_context does not match the validated context fingerprint."
                         ]
                     )
 

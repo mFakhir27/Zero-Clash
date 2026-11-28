@@ -47,12 +47,20 @@ def _make_executor(
 
 
 def test_tool_declarations_allowlist_forbid_approval_and_validate_with_sdk() -> None:
-    """Scenarios 1 & 3: Exactly 4 approved tools exist, no commit/approval tools exist, SDK accepts all 4."""
+    """Scenarios 1 & 3: Only the approved tools exist (4 incremental + 1 complete generation),
+    no commit/approval tools exist, and the SDK accepts every declaration."""
     tools = build_tool_declarations()
     names = [t["name"] for t in tools]
 
     assert tuple(names) == APPROVED_TOOL_NAMES
-    assert len(tools) == 4
+    assert len(tools) == 5
+    assert names[:4] == [
+        "get_schedule_overview",
+        "propose_add",
+        "propose_update",
+        "propose_repair",
+    ]
+    assert names[4] == "generate_full_timetable"
     assert set(names).isdisjoint(FORBIDDEN_MUTATION_TOOL_NAMES)
 
     for tool in tools:
@@ -68,7 +76,7 @@ def test_tool_declarations_allowlist_forbid_approval_and_validate_with_sdk() -> 
             }
         )
         assert req_model.model == model_name
-        assert len(req_model.tools or []) == 4
+        assert len(req_model.tools or []) == len(APPROVED_TOOL_NAMES)
 
 
 def test_unknown_forbidden_malformed_and_unexpected_args_rejected(tmp_path: Path) -> None:
