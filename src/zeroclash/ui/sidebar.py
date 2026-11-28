@@ -1,0 +1,181 @@
+"""Left sidebar controls: department status, execution mode, safety, confirmed resets, and demo prompts."""
+
+import html
+
+import streamlit as st
+
+from zeroclash.data import DEPARTMENT_NAME, INSTITUTION_NAME, build_cs_department_seed
+from zeroclash.domain import ScheduleState
+from zeroclash.repository import LocalJsonRepository
+from zeroclash.ui.state import sync_pending_proposal
+from zeroclash.ui.view_models import QUICK_DEMO_PROMPTS, DiagnosticSummary
+
+
+def render_sidebar(
+    active_state: ScheduleState,
+    diagnostic: DiagnosticSummary,
+) -> None:
+    """Render the Stitch-styled ZeroClash control sidebar using native Streamlit widgets."""
+    esc = html.escape
+    repo: LocalJsonRepository = st.session_state["zc_repository"]
+
+    total_acts = diagnostic.total_activities
+    sched_acts = diagnostic.scheduled_count
+    pct = int(round((sched_acts / total_acts) * 100)) if total_acts > 0 else 0
+    pill_cls = f"zc-pill zc-pill-{diagnostic.status_tone}"
+
+    with st.sidebar:
+        st.markdown("### ZeroClash")
+        st.caption("Autonomous Operational Scheduling Agent")
+
+        st.markdown(
+            f"""
+            <div class="zc-dept-card">
+                <div class="zc-dept-header">
+                    <span>BSCS CompSci</span>
+                    <span class="zc-pill zc-pill-blue">Rev #{active_state.revision_number}</span>
+                </div>
+                <div class="zc-dept-sub">
+                    <span>Scheduled</span>
+                    <strong>{sched_acts}/{total_acts} ({pct}%)</strong>
+                </div>
+                <div>
+                    <span class="{pill_cls}">{esc(diagnostic.status_label)}</span>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("**EXECUTION MODE**")
+        mode_labels = {
+            "autonomous": "Autonomous (Default) — Auto-commit verified fixes",
+            "approval": "Human Approval — Stage proposals for sign-off",
+        }
+        current_mode = st.session_state.get("zc_execution_mode", "autonomous")
+        selected_mode = st.radio(
+            "Execution Mode",
+            options=["autonomous", "approval"],
+            index=0 if current_mode == "autonomous" else 1,
+            format_func=lambda m: mode_labels[m],
+            key="zc_mode_radio",
+            label_visibility="collapsed",
+        )
+        st.session_state["zc_execution_mode"] = selected_mode
+
+        st.markdown("**OPERATIONAL SAFETY**")
+        authorized = st.checkbox(
+            "Authorize moving unrelated classes",
+            value=bool(st.session_state.get("zc_allow_move_others_authorized", False)),
+            key="zc_move_auth_checkbox",
+            help=(
+                "Unchecked by default. When unchecked in Autonomous mode, any proposal that "
+                "displaces unrelated or unaffected classes is automatically held PENDING for "
+                "explicit human approval."
+            ),
+        )
+        st.session_state["zc_allow_move_others_authorized"] = bool(authorized)
+
+        st.divider()
+
+        # Explicit two-step confirmation for Clear to Unscheduled Catalog (Safeguard #6)
+        if not st.session_state.get("zc_confirm_clear_catalog", False):
+            if st.button(
+                "Clear to Unscheduled Catalog",
+                key="btn_req_clear_catalog",
+                width="stretch",
+                help="Clears all class placements while keeping courses, faculty, sections, and rooms for full timetable generation.",
+            ):
+                st.session_state["zc_confirm_clear_catalog"] = True
+                st.session_state["zc_confirm_reset_seed"] = False
+                st.rerun()
+        else:
+            st.warning(
+                f"Clear all {sched_acts} scheduled placements and mark any pending proposals STALE? "
+                "(Courses, faculty, sections, and rooms remain intact.)"
+            )
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button(
+                    "Confirm Clear",
+                    key="btn_confirm_clear_catalog",
+                    type="primary",
+                    width="stretch",
+                ):
+                    cleared = repo.reset_to_unscheduled_catalog(actor="human")
+                    st.session_state["zc_confirm_clear_catalog"] = False
+                    st.session_state["zc_pending_proposal_id"] = None
+                    st.session_state["zc_last_diagnostic"] = None
+                    sync_pending_proposal()
+                    st.session_state["zc_status_banner"] = (
+                        "info",
+                        f"Cleared placements to Unscheduled Catalog (Rev #{cleared.revision_number}, "
+                        f"0/{len(cleared.activities)} scheduled).",
+                    )
+                    st.rerun()
+            with c2:
+                if st.button(
+                    "Cancel",
+                    key="btn_cancel_clear_catalog",
+                    width="stretch",
+                ):
+                    st.session_state["zc_confirm_clear_catalog"] = False
+                    st.rerun()
+
+        # Explicit two-step confirmation for Reset to Seed Schedule (Safeguard #6)
+        if not st.session_state.get("zc_confirm_reset_seed", False):
+            if st.button(
+                "Reset to Seed Schedule",
+                key="btn_req_reset_seed",
+                width="stretch",
+                help="Restores the baseline 10-activity Pakistani BSCS demonstration schedule at Revision #1.",
+            ):
+                st.session_state["zc_confirm_reset_seed"] = True
+                st.session_state["zc_confirm_clear_catalog"] = False
+                st.rerun()
+        else:
+            st.warning(
+                "Reset active schedule back to Revision #1 baseline BSCS seed and mark pending proposals STALE?"
+            )
+            r1, r2 = st.columns(2)
+            with r1:
+                if st.button(
+                    "Confirm Reset",
+                    key="btn_confirm_reset_seed",
+                    type="primary",
+                    width="stretch",
+                ):
+                    reset_state = repo.reset_to_seed(build_cs_department_seed(), actor="human")
+                    st.session_state["zc_confirm_reset_seed"] = False
+                    st.session_state["zc_pending_proposal_id"] = None
+                    st.session_state["zc_last_diagnostic"] = None
+                    sync_pending_proposal()
+                    st.session_state["zc_status_banner"] = (
+                        "success",
+                        f"Reset active schedule to baseline BSCS seed (Rev #{reset_state.revision_number}, "
+                        f"{len(reset_state.assignments)}/{len(reset_state.activities)} scheduled).",
+                    )
+                    st.rerun()
+            with r2:
+                if st.button(
+                    "Cancel",
+                    key="btn_cancel_reset_seed",
+                    width="stretch",
+                ):
+                    st.session_state["zc_confirm_reset_seed"] = False
+                    st.rerun()
+
+        st.divider()
+        st.markdown("**QUICK DEMO PROMPTS**")
+        for demo in QUICK_DEMO_PROMPTS:
+            if st.button(
+                demo.button_label,
+                key=f"btn_{demo.key}",
+                width="stretch",
+                help=f"[{demo.category}] {demo.prompt_text}",
+            ):
+                st.session_state["zc_queued_prompt"] = demo.prompt_text
+                st.rerun()
+
+        st.divider()
+        st.caption(f"**{DEPARTMENT_NAME}**\n\n{INSTITUTION_NAME}\n\nTimezone: `{active_state.timezone}`")
