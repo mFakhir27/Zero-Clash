@@ -1,0 +1,9 @@
+# Streamlit Community Cloud dependency manifest.
+#
+# A single "." installs this repository's local `zeroclash` package via pip,
+# which pulls every runtime dependency declared in pyproject.toml
+# ([project].dependencies). Keeping this file present also stops Streamlit
+# Community Cloud from auto-detecting a Poetry/Pipenv workflow.
+#
+# Add runtime dependencies to pyproject.toml, never here.
+.

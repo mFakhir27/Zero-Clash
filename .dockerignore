@@ -1,0 +1,52 @@
+# --- Secrets: never copy real credentials into an image ---
+.env
+.env.*
+.streamlit/secrets.toml
+*credentials*.json
+*service-account*.json
+*.pem
+
+# --- Virtual environments ---
+.venv
+venv
+env
+
+# --- Version control and CI ---
+.git
+.gitattributes
+.gitignore
+.github
+
+# --- Python caches, bytecode and build artifacts ---
+__pycache__
+*.py[cod]
+*$py.class
+*.egg-info
+.eggs
+dist
+build
+
+# --- Test assets (not needed in the runtime image) ---
+tests
+.pytest_cache
+.coverage
+htmlcov
+.mypy_cache
+.ruff_cache
+
+# --- Local runtime storage (the image must seed a fresh schedule on boot) ---
+data
+
+# --- Local temporary and cache files ---
+*.log
+*.tmp
+*.bak
+tmp
+temp
+.cache
+
+# --- Editor and OS cruft ---
+.vscode
+.idea
+.DS_Store
+Thumbs.db
