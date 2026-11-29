@@ -36,4 +36,4 @@ USER appuser
 # Cloud Run injects $PORT (normally 8080); the CMD falls back to 8080 locally.
 EXPOSE 8080
 
-CMD ["sh", "-c", "streamlit run src/zeroclash/ui/app.py --server.port=${PORT:-8080} --server.address=0.0.0.0 --server.headless=true --server.enableCORS=false --server.enableXsrfProtection=false"]
+CMD ["sh", "-c", "streamlit run src/zeroclash/ui/app.py --server.port=${PORT:-8080} --server.address=0.0.0.0 --server.headless=true --server.enableCORS=true --server.enableXsrfProtection=true"]

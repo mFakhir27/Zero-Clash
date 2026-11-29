@@ -36,3 +36,207 @@ jobs:
 
       - name: Run test suite
         run: python -m pytest -q
+
+  docker-smoke:
+    name: Docker image smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      IMAGE_TAG: zeroclash:ci
+      CONTAINER_NAME: zeroclash-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+      HOST_PORT: "18080"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Confirm Docker is available
+        run: docker version
+
+      - name: Build application image
+        run: docker build -t "$IMAGE_TAG" .
+
+      - name: Verify image user, imports, and writable storage
+        run: |
+          docker run --rm -i "$IMAGE_TAG" python - <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          failures = []
+
+          euid = os.geteuid()
+          print("os.geteuid()             :", euid)
+          if euid == 0:
+              failures.append("image runs as root (os.geteuid() == 0)")
+
+          import zeroclash  # noqa: F401
+          print("import zeroclash         : ok")
+
+          from ortools.sat.python import cp_model  # noqa: F401
+          print("import cp_model          : ok")
+
+          store = pathlib.Path(os.environ["ZEROCLASH_LOCAL_DB_PATH"])
+          data_dir = store.parent
+          print("ZEROCLASH_LOCAL_DB_PATH  :", store)
+          if str(data_dir) != "/tmp/zeroclash_data":
+              failures.append("expected data dir /tmp/zeroclash_data, got " + str(data_dir))
+
+          data_dir.mkdir(parents=True, exist_ok=True)
+          writable = os.access(data_dir, os.W_OK)
+          print("data dir writable        :", writable, str(data_dir))
+          if not writable:
+              failures.append(str(data_dir) + " is not writable")
+
+          expected = '{"ci":"probe"}'
+          probe = data_dir / "ci_write_probe.json"
+          probe.write_text(expected, encoding="utf-8")
+          read_back = probe.read_text(encoding="utf-8")
+          probe.unlink()
+          removed = not probe.exists()
+          print("write/read/remove probe  :", "wrote+read ok" if read_back == expected else "ROUND-TRIP FAILED", "| removed:", removed)
+          if read_back != expected:
+              failures.append("probe file content did not round-trip")
+          if not removed:
+              failures.append("probe file could not be removed")
+
+          key_set = bool(os.environ.get("GEMINI_API_KEY", ""))
+          print("GEMINI_API_KEY configured:", key_set)
+          if key_set:
+              failures.append("GEMINI_API_KEY must not be configured in the image")
+
+          dotenv_present = pathlib.Path("/app/.env").exists()
+          print("/app/.env present        :", dotenv_present)
+          if dotenv_present:
+              failures.append("/app/.env must not be baked into the image")
+
+          if failures:
+              for item in failures:
+                  print("FAIL:", item, file=sys.stderr)
+              sys.exit(1)
+          print("image-level verification : PASS")
+          PY
+
+      - name: Start container in detached mode
+        run: |
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -e PORT=8080 \
+            -p "${HOST_PORT}:8080" \
+            "$IMAGE_TAG"
+          docker ps --filter "name=$CONTAINER_NAME" --format 'started: {{.Names}} | {{.Status}} | {{.Ports}}'
+
+      - name: Wait for container HTTP readiness
+        run: |
+          health_url="http://127.0.0.1:${HOST_PORT}/_stcore/health"
+          ready=0
+          for attempt in $(seq 1 60); do
+            code="$(curl -s -o /tmp/health_body -w '%{http_code}' "$health_url" || true)"
+            if [ "$code" = "200" ]; then
+              body="$(cat /tmp/health_body)"
+              if [ "$body" = "ok" ]; then
+                echo "GET /_stcore/health      : HTTP 200, body '${body}' (ready after ${attempt} attempt(s))"
+                ready=1
+                break
+              fi
+              echo "attempt ${attempt}: HTTP 200 but body '${body}' is not 'ok'"
+            else
+              echo "attempt ${attempt}: HTTP ${code} (not ready yet)"
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::container did not report a healthy /_stcore/health within 120s"
+            docker logs "$CONTAINER_NAME" || true
+            exit 1
+          fi
+
+      - name: Verify root endpoint
+        run: |
+          code="$(curl -s -o /tmp/root_body -w '%{http_code}' "http://127.0.0.1:${HOST_PORT}/")"
+          bytes="$(wc -c < /tmp/root_body)"
+          echo "GET /                    : HTTP ${code}, ${bytes} bytes"
+          if [ "$code" != "200" ]; then
+            echo "::error::GET / returned HTTP ${code}, expected 200"
+            docker logs "$CONTAINER_NAME" || true
+            exit 1
+          fi
+
+      - name: Run Streamlit AppTest inside the running container
+        run: |
+          docker exec -i "$CONTAINER_NAME" python - <<'PY'
+          import os
+          import sys
+
+          from streamlit.testing.v1 import AppTest
+
+          failures = []
+
+          at = AppTest.from_file("src/zeroclash/ui/app.py", default_timeout=180)
+          at.run()
+
+          app_exception = at.exception[0].value if at.exception else None
+          print("app exception            :", app_exception if app_exception else "NONE")
+          if app_exception:
+              print("FAIL: application raised an exception inside the container", file=sys.stderr)
+              sys.exit(1)
+
+          settings = at.session_state["zc_settings"]
+          print("has_gemini_key           :", settings.has_gemini_key)
+          if settings.has_gemini_key:
+              failures.append("a Gemini API key is configured inside the container")
+          if os.environ.get("GEMINI_API_KEY", ""):
+              failures.append("GEMINI_API_KEY is set inside the container")
+          print("execution path           : keyless / manual-form mode")
+
+          repo = at.session_state["zc_repository"]
+          print("repository               :", type(repo).__name__)
+          print("service                  :", type(at.session_state["zc_service"]).__name__)
+          print("agent runtime            :", type(at.session_state["zc_runtime"]).__name__)
+
+          state = repo.get_active_schedule()
+          print("seeded revision          :", state.revision_number)
+          print("activities               :", len(state.activities))
+          print("assignments              :", len(state.assignments))
+          if len(state.activities) != 10:
+              failures.append("expected 10 activities, got " + str(len(state.activities)))
+          if len(state.assignments) != 10:
+              failures.append("expected 10 assignments, got " + str(len(state.assignments)))
+
+          store = os.environ["ZEROCLASH_LOCAL_DB_PATH"]
+          store_written = os.path.exists(store)
+          print("schedule store written   :", store_written, store)
+          if not store_written:
+              failures.append("schedule store was not created at " + store)
+
+          if failures:
+              for item in failures:
+                  print("FAIL:", item, file=sys.stderr)
+              sys.exit(1)
+          print("in-container AppTest     : PASS")
+          PY
+
+      - name: Verify container logs contain no Python traceback
+        run: |
+          docker logs "$CONTAINER_NAME" > /tmp/container.log 2>&1 || true
+          echo "----- container logs -----"
+          cat /tmp/container.log
+          echo "--------------------------"
+          if grep -q "Traceback (most recent call last)" /tmp/container.log; then
+            echo "::error::container logs contain a Python traceback"
+            exit 1
+          fi
+          echo "container logs           : no Python traceback found"
+
+      - name: Stop and remove smoke-test container
+        if: always()
+        run: |
+          docker stop "$CONTAINER_NAME" > /dev/null 2>&1 || true
+          docker rm -f "$CONTAINER_NAME" > /dev/null 2>&1 || true
+          remaining="$(docker ps -a --filter "name=$CONTAINER_NAME" --format '{{.Names}}' || true)"
+          if [ -n "$remaining" ]; then
+            echo "::warning::container still present after cleanup: $remaining"
+          else
+            echo "cleanup                  : container stopped and removed"
+          fi
