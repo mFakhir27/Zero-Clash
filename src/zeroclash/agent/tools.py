@@ -1599,6 +1599,38 @@ class AgentToolExecutor:
                         for sub in (context.authorized_substitutions if context else [])
                     ],
                     "moved_activity_ids": list(proposal.moved_activity_ids),
+                    # Exact old and new placements: without these the model has to guess
+                    # where classes went, and it will guess wrong.
+                    "changes": [
+                        {
+                            "activity_id": item.activity_id,
+                            "title": item.title,
+                            "section": item.group_name,
+                            "teacher": item.person_name,
+                            "from": (
+                                format_day_time(
+                                    item.previous_assignment.day,
+                                    item.previous_assignment.start_slot,
+                                    item.previous_assignment.end_slot,
+                                )
+                                if item.previous_assignment
+                                else None
+                            ),
+                            "to": (
+                                format_day_time(
+                                    item.new_assignment.day,
+                                    item.new_assignment.start_slot,
+                                    item.new_assignment.end_slot,
+                                )
+                                if item.new_assignment
+                                else None
+                            ),
+                            "room": item.primary_resource_name,
+                            "summary": item.summary,
+                        }
+                        for item in proposal.diffs
+                        if item.change_type != "UNCHANGED"
+                    ],
                     "moved_unaffected_activity_ids": list(
                         proposal.moved_unaffected_activity_ids
                     ),

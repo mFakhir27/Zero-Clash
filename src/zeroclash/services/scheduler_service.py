@@ -46,6 +46,7 @@ from zeroclash.domain.models import (
     is_additional_resource_compatible,
     is_primary_resource_compatible,
     resolve_updated_preferences,
+    slot_to_clock,
     verify_sha256_fingerprint,
     weekly_teaching_load,
 )
@@ -2131,14 +2132,26 @@ class SchedulerService:
             p.id: p for p in proposal.proposed_state.people
         }
         load = weekly_teaching_load(proposal.proposed_state.activities)
-        disruption = (
-            proposal.repair_context.reason if proposal.repair_context else proposal.summary
-        )
 
         def name_of(person_id: str | None) -> str | None:
             if person_id is None:
                 return None
             return people[person_id].name if person_id in people else person_id
+
+        context = proposal.repair_context
+        disruption = context.reason if context else proposal.summary
+        if context and context.unavailable_people:
+            # The caller's reason may be missing or generic, so Python always records
+            # who was reported unavailable and exactly when.
+            absences = "; ".join(
+                f"{name_of(entry.entity_id)} unavailable "
+                + ", ".join(
+                    f"{w.day.value} {slot_to_clock(w.start_slot)}-{slot_to_clock(w.end_slot)}"
+                    for w in entry.windows
+                )
+                for entry in context.unavailable_people
+            )
+            disruption = f"{disruption} ({absences})"
 
         changed: list[tuple[Activity, Activity]] = [
             (baseline[a.id], a)

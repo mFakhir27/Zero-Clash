@@ -77,7 +77,8 @@ def test_fully_authorized_substitution_commits_automatically_and_is_traced(
     assert _lead(repo) == "inst_omar"
     [change] = outcome.record.teacher_changes
     assert change["decision"] == "auto_committed"
-    assert change["reason"] == "inst_nadia is absent"
+    assert change["reason"].startswith("inst_nadia is absent (")
+    assert "Dr. Nadia Qureshi unavailable " in change["reason"]
     assert change["from_person_id"] == "inst_nadia"
     assert change["to_person_id"] == "inst_omar"
     assert change["to_person_name"] == "Mr. Omar Sheikh"
@@ -233,3 +234,22 @@ def test_turn_trace_records_the_teacher_change(tmp_path: Path) -> None:
 
     assert [c["decision"] for c in result.trace.teacher_changes] == ["auto_committed"]
     assert result.trace.teacher_changes[0]["to_person_id"] == "inst_omar"
+
+
+@pytest.mark.parametrize("permitted", [True, False])
+def test_recovery_tool_reports_exact_old_and_new_placements(
+    tmp_path: Path, permitted: bool
+) -> None:
+    """Regression from a live run: without placements the model invented the new day."""
+    repo, service = _workspace(tmp_path, permitted=permitted, workload_limit=10)
+
+    outcome = _run_agent_recovery(repo, service)
+
+    for option in outcome.payload["alternatives"]:
+        assert option["changes"]
+        proposal = repo.get_proposal(option["proposal_id"])
+        placed = {a.activity_id: a for a in proposal.proposed_state.assignments}
+        for change in option["changes"]:
+            new = placed[change["activity_id"]]
+            assert change["to"].startswith(new.day.value)
+            assert change["from"] and change["teacher"] and change["section"]
