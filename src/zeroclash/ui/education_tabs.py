@@ -1,4 +1,4 @@
-"""College and university screens: setup, structure, faculty, AI builder, live operations.
+"""College and university screens: setup, structure, faculty, review/create, incidents.
 
 Every button here calls the same SchedulerService or agent runtime used elsewhere.
 Form logic lives in `workspace_draft`, so it can be tested without Streamlit.
@@ -8,8 +8,7 @@ from typing import Any
 
 import streamlit as st
 
-from zeroclash.agent import check_client_readiness
-from zeroclash.config import AgentExecutionMode, Settings
+from zeroclash.config import AgentExecutionMode
 from zeroclash.domain import (
     DAY_ORDER,
     AddActivityRequest,
@@ -29,7 +28,6 @@ from zeroclash.services import SchedulerService
 from zeroclash.ui import workspace_draft as wd
 from zeroclash.ui.state import (
     approve_staged_proposal,
-    dispatch_agent_prompt,
     record_manual_outcome,
 )
 from zeroclash.ui.view_models import (
@@ -143,11 +141,11 @@ def _draft_table(collection: str, rows: list[dict[str, Any]]) -> None:
 
 def render_institution_setup_tab(active_state: ScheduleState) -> None:
     """Institution type, name, week, hours, period length, and breaks."""
-    st.markdown("#### Institution Setup")
+    st.markdown("#### Institution")
     st.info(f"**Active workspace:** {active_state.profile.describe()}")
     st.caption(
-        "This tab edits a DRAFT. Nothing changes until you create the workspace in "
-        "AI Timetable Builder. One institution is active at a time (not multi-tenant)."
+        "This step edits a DRAFT. Nothing changes until you create the workspace in "
+        "step 4. One institution is active at a time (not multi-tenant)."
     )
 
     col_a, col_b = st.columns(2)
@@ -508,51 +506,12 @@ def _render_substitution_permissions(active_state: ScheduleState) -> None:
             st.rerun()
 
 
-# ------------------------------------------------------------------ 4. builder
+# ------------------------------------------------------------------ 4. review
 
 
-def render_ai_builder_section(active_state: ScheduleState) -> None:
-    """Natural-language builder plus review-and-create for the structured draft."""
-    st.markdown("#### AI Timetable Builder")
-    settings: Settings = st.session_state["zc_settings"]
-    readiness = check_client_readiness(settings)
-    if not readiness.ready:
-        st.warning(
-            "The AI builder needs GEMINI_API_KEY. The structured builder below works "
-            "without it and uses the same solver and validator."
-        )
-
-    with st.form("zc_ai_builder_form"):
-        instruction = st.text_area(
-            "Describe the timetable you need",
-            placeholder=(
-                "Create the weekly timetable for First Year ICS and Pre-Medical. "
-                "Classes Monday to Saturday. List teachers, subjects, weekly sessions, "
-                "durations, class sizes and rooms; ZeroClash asks for anything missing."
-            ),
-            height=140,
-            key="zc_ai_builder_text",
-        )
-        allow_replace = st.checkbox(
-            "Authorize the agent to replace the active workspace for this instruction",
-            key="zc_ai_replace_auth",
-        )
-        submitted = st.form_submit_button("Build with AI", type="primary")
-        if submitted and instruction.strip():
-            with st.spinner("Running the agent, OR-Tools, and independent validation..."):
-                dispatch_agent_prompt(
-                    instruction, allow_workspace_replace_authorized=allow_replace
-                )
-            st.rerun()
-
-    messages = st.session_state.get("zc_chat_messages", [])
-    if messages:
-        with st.container(border=True):
-            st.caption("Latest agent reply")
-            st.write(messages[-1]["content"])
-
-    st.divider()
-    st.markdown("##### Structured Builder: review and create")
+def render_review_and_create_section(active_state: ScheduleState) -> None:
+    """Review the structured draft and create the workspace from it."""
+    st.markdown("#### Review & Create")
     draft = _draft()
     st.write(
         f"Draft: {len(draft['groups'])} section(s), {len(draft['instructors'])} "
@@ -585,7 +544,7 @@ def render_ai_builder_section(active_state: ScheduleState) -> None:
             backup = f" Backup: {result.backup_path}" if result.backup_path else ""
             _flash(
                 "success",
-                f"{result.summary} Now generate the timetable below.{backup}",
+                f"{result.summary} Next, open Timetable > Generate.{backup}",
             )
             st.rerun()
         except (ZeroClashError, ValueError) as exc:
@@ -599,7 +558,6 @@ def render_ai_builder_section(active_state: ScheduleState) -> None:
             "The active workspace cannot be timetabled:\n\n"
             + "\n".join(f"- {b}" for b in blockers)
         )
-    st.divider()
 
 
 # ------------------------------------------------------------------ 6. live ops
@@ -675,10 +633,11 @@ def _run_recovery(request: RepairScheduleRequest) -> None:
 
 def render_live_operations_section(active_state: ScheduleState) -> None:
     """Incident intake connected to the disruption, repair, and ADD services."""
-    st.markdown("#### Live Operations & Disruption Recovery")
+    st.markdown("#### Report an incident")
     st.caption(
-        "Recovery options are solved and validated, then wait for you to commit one. "
-        "Unaffected classes move only if 'Authorize moving unrelated classes' is ticked."
+        "Choose what happened. ZeroClash finds checked recovery options and waits for you "
+        "to commit one. Extra classes follow your approval setting. Unaffected classes move "
+        "only if 'Authorize moving unrelated classes' is ticked."
     )
     if not active_state.assignments:
         st.info("There is no committed timetable yet. Generate one first.")
