@@ -236,6 +236,7 @@ class Activity(BaseModel):
     id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     person_id: str = Field(min_length=1)
+    co_person_ids: list[str] = Field(default_factory=list)
     group_id: str = Field(min_length=1)
     duration_slots: int = Field(gt=0, le=SLOTS_PER_DAY)
     required_resource_type: ResourceType
@@ -255,6 +256,55 @@ class Activity(BaseModel):
                     f"preferred_start_slots values must be in [0, {SLOTS_PER_DAY - 1}], got {slot}."
                 )
         return slots
+
+    @field_validator("co_person_ids")
+    @classmethod
+    def _validate_co_person_ids(cls, ids: list[str]) -> list[str]:
+        """Strip, reject blank entries, and deduplicate co-instructor identifiers."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_id in ids:
+            value = raw_id.strip()
+            if not value:
+                raise ValueError(
+                    "co_person_ids cannot contain empty or whitespace-only identifiers."
+                )
+            if value in seen:
+                continue
+            seen.add(value)
+            cleaned.append(value)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_distinct_instructors(self) -> "Activity":
+        """Reject a co-instructor list that repeats the primary person_id."""
+        if self.person_id in self.co_person_ids:
+            raise ValueError(
+                f"Activity '{self.id}': co_person_ids must not repeat the primary "
+                f"person_id '{self.person_id}'."
+            )
+        return self
+
+
+def activity_instructor_ids(activity: Activity) -> list[str]:
+    """Return every instructor assigned to an activity: [person_id, *co_person_ids].
+
+    This is the single shared source of truth for "who teaches this activity". The
+    solver, the independent deterministic validator, disruption detection, the diff
+    engine, the scheduler service, the agent tools, and the UI view models all call
+    it instead of reading `person_id` directly, so a co-instructor can never be
+    silently dropped from a constraint, an availability check, or a report.
+
+    For an activity with no co-instructors this returns `[person_id]`, so every
+    caller keeps its original single-instructor behavior exactly.
+    """
+    instructor_ids: list[str] = [activity.person_id]
+    seen: set[str] = {activity.person_id}
+    for co_id in activity.co_person_ids:
+        if co_id not in seen:
+            seen.add(co_id)
+            instructor_ids.append(co_id)
+    return instructor_ids
 
 
 class Assignment(BaseModel):
@@ -359,6 +409,59 @@ class ScheduleState(BaseModel):
         return self
 
 
+def institution_default_operating_windows() -> list[TimeWindow]:
+    """Return the institution's configured operating window: Mon-Fri 08:00-18:00,
+    excluding the department-wide Friday 13:00-14:30 Jummah prayer break.
+
+    This is the ONLY sanctioned default availability in the system and it is defined
+    exactly once, here. It is never applied to a new person or group automatically:
+    a caller must opt in explicitly, so missing availability is always either a
+    deliberate institutional choice or a question put back to the user.
+    """
+    windows: list[TimeWindow] = []
+    jummah_start = min(JUMMA_BREAK_SLOTS)
+    jummah_end = max(JUMMA_BREAK_SLOTS) + 1
+    for day in DAY_ORDER:
+        if day != JUMMA_BREAK_DAY:
+            windows.append(TimeWindow(day=day, start_slot=0, end_slot=SLOTS_PER_DAY))
+            continue
+        windows.append(TimeWindow(day=day, start_slot=0, end_slot=jummah_start))
+        windows.append(TimeWindow(day=day, start_slot=jummah_end, end_slot=SLOTS_PER_DAY))
+    return windows
+
+
+class CatalogAdditions(BaseModel):
+    """The new catalog records a single proposal is authorized to introduce.
+
+    These are fully validated domain models, never drafts: Python has already
+    resolved every client_ref and generated every stable ID by the time a
+    CatalogAdditions is built. It is persisted on the proposal and fingerprinted,
+    so the independent validator and the repository can both confirm the candidate
+    state adds exactly these records and nothing else.
+
+    Resources are deliberately absent. A proposal may introduce instructors and
+    student groups; it may never invent rooms or equipment.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    people: list[Person] = Field(default_factory=list)
+    groups: list[Group] = Field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        """Return True when this proposal introduces no new catalog records."""
+        return not self.people and not self.groups
+
+    def person_ids(self) -> set[str]:
+        """Return the IDs of every newly introduced person."""
+        return {person.id for person in self.people}
+
+    def group_ids(self) -> set[str]:
+        """Return the IDs of every newly introduced student group."""
+        return {group.id for group in self.groups}
+
+
 class ScheduleDiffItem(BaseModel):
     """Human-readable change record for a single activity in a proposal."""
 
@@ -367,6 +470,8 @@ class ScheduleDiffItem(BaseModel):
     change_type: Literal["ADDED", "MODIFIED", "MOVED", "UNCHANGED", "REMOVED"]
     person_id: str = ""
     person_name: str = ""
+    co_person_ids: list[str] = Field(default_factory=list)
+    co_person_names: list[str] = Field(default_factory=list)
     group_id: str = ""
     group_name: str = ""
     day_time: str = ""
@@ -395,6 +500,7 @@ class ScheduleProposal(BaseModel):
     affected_activity_ids: list[str] = Field(default_factory=list)
     repair_context: RepairProposalContext | None = Field(default=None)
     generation_context: GenerationProposalContext | None = Field(default=None)
+    catalog_additions: CatalogAdditions | None = Field(default=None)
     solver_status: str = Field(min_length=1)
     solver_message: str = ""
     solve_time_ms: float = 0.0
@@ -441,7 +547,7 @@ class ChangeHistoryEntry(BaseModel):
 
     revision_number: int = Field(ge=1)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    operation: OperationType | Literal["SEED", "RESET"]
+    operation: OperationType | Literal["SEED", "RESET", "MIGRATE"]
     actor: str = Field(default="system", min_length=1)
     summary: str = Field(min_length=1)
     proposal_id: str | None = None
@@ -572,6 +678,11 @@ def compute_repair_context_fingerprint(context: RepairProposalContext) -> str:
 def compute_generation_context_fingerprint(context: GenerationProposalContext) -> str:
     """Return a deterministic SHA-256 hex fingerprint of a serialized GenerationProposalContext."""
     return _compute_canonical_model_hash(context)
+
+
+def compute_catalog_additions_fingerprint(additions: CatalogAdditions) -> str:
+    """Return a deterministic SHA-256 hex fingerprint of a serialized CatalogAdditions."""
+    return _compute_canonical_model_hash(additions)
 
 
 def verify_sha256_fingerprint(stored_hash: str | None, expected_hash: str) -> bool:

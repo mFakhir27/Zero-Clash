@@ -14,6 +14,7 @@ from zeroclash.domain import (
     ScheduleState,
     SLOTS_PER_DAY,
     TimeWindow,
+    institution_default_operating_windows,
 )
 
 INSTITUTION_NAME = "Pakistani Institute of Computing & Emerging Sciences (Synthetic Demo)"
@@ -24,16 +25,12 @@ SEED_UPDATED_AT = datetime(2026, 11, 26, 9, 0, tzinfo=KARACHI_TZ)
 
 
 def _department_operating_windows() -> list[TimeWindow]:
-    """Return standard Mon-Fri operating hours (08:00-18:00) excluding Friday Jumma 13:00-14:30."""
-    return [
-        TimeWindow(day=DayOfWeek.MON, start_slot=0, end_slot=SLOTS_PER_DAY),
-        TimeWindow(day=DayOfWeek.TUE, start_slot=0, end_slot=SLOTS_PER_DAY),
-        TimeWindow(day=DayOfWeek.WED, start_slot=0, end_slot=SLOTS_PER_DAY),
-        TimeWindow(day=DayOfWeek.THU, start_slot=0, end_slot=SLOTS_PER_DAY),
-        # Friday excludes slots 10, 11, 12 (13:00-14:30 Jumma prayer break).
-        TimeWindow(day=DayOfWeek.FRI, start_slot=0, end_slot=10),
-        TimeWindow(day=DayOfWeek.FRI, start_slot=13, end_slot=SLOTS_PER_DAY),
-    ]
+    """Return the institution's standard Mon-Fri operating hours excluding Friday Jumma.
+
+    Delegates to `institution_default_operating_windows()` so the institution's
+    operating window is defined exactly once, in the domain layer.
+    """
+    return institution_default_operating_windows()
 
 
 def build_cs_department_seed() -> ScheduleState:

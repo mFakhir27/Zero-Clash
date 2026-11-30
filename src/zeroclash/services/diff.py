@@ -13,11 +13,13 @@ from zeroclash.domain.models import (
     Resource,
     ScheduleDiffItem,
     ScheduleState,
+    activity_instructor_ids,
 )
 
 _ACTIVITY_COMPARISON_FIELDS: tuple[str, ...] = (
     "title",
     "person_id",
+    "co_person_ids",
     "group_id",
     "duration_slots",
     "required_resource_type",
@@ -139,6 +141,19 @@ def _placement_change_flags(
     return day_time_changed, primary_changed, additional_changed
 
 
+def _instructor_text(meta: dict[str, object]) -> str:
+    """Render "Primary" or "Primary with Co-A, Co-B" for human-readable diff summaries.
+
+    With no co-instructors this returns the primary name alone, so single-instructor
+    summaries are byte-identical to the previous wording.
+    """
+    primary = str(meta.get("person_name", ""))
+    co_names = [str(name) for name in (meta.get("co_person_names") or [])]
+    if not co_names:
+        return primary
+    return f"{primary} with {', '.join(co_names)}"
+
+
 def _build_metadata(
     activity: Activity,
     assignment: Assignment | None,
@@ -148,6 +163,12 @@ def _build_metadata(
 ) -> dict[str, object]:
     person = people_by_id.get(activity.person_id)
     group = groups_by_id.get(activity.group_id)
+    co_person_ids = [
+        pid for pid in activity_instructor_ids(activity) if pid != activity.person_id
+    ]
+    co_person_names = [
+        people_by_id[pid].name if pid in people_by_id else pid for pid in co_person_ids
+    ]
     primary_name, additional_names = _resolve_resource_names(assignment, resources_by_id)
     day_time = (
         format_day_time(assignment.day, assignment.start_slot, assignment.end_slot)
@@ -157,6 +178,8 @@ def _build_metadata(
     return {
         "person_id": activity.person_id,
         "person_name": person.name if person else activity.person_id,
+        "co_person_ids": co_person_ids,
+        "co_person_names": co_person_names,
         "group_id": activity.group_id,
         "group_name": group.name if group else activity.group_id,
         "day_time": day_time,
@@ -214,7 +237,7 @@ def compute_schedule_diff(
             placement_text = _format_assignment_text(cand_assign, resources_by_id)
             summary = (
                 f"Added '{cand_act.title}' for {meta['group_name']} "
-                f"with {meta['person_name']} on {placement_text}."
+                f"with {_instructor_text(meta)} on {placement_text}."
             )
             items.append(
                 ScheduleDiffItem(
@@ -276,7 +299,7 @@ def compute_schedule_diff(
             detail_parts.append(f"primary_room_changed={primary_changed}")
             detail_parts.append(f"additional_resources_changed={additional_changed}")
             summary = (
-                f"Updated '{cand_act.title}' ({meta['group_name']}, {meta['person_name']}): "
+                f"Updated '{cand_act.title}' ({meta['group_name']}, {_instructor_text(meta)}): "
                 f"{prev_text} -> {new_text} ({'; '.join(detail_parts)})."
             )
             items.append(
@@ -307,7 +330,7 @@ def compute_schedule_diff(
             else:
                 move_label = "Moved"
             summary = (
-                f"{move_label} '{cand_act.title}' ({meta['group_name']}, {meta['person_name']}): "
+                f"{move_label} '{cand_act.title}' ({meta['group_name']}, {_instructor_text(meta)}): "
                 f"{prev_text} -> {new_text}."
             )
             items.append(

@@ -8,6 +8,7 @@ from zeroclash.domain.models import (
     DayOfWeek,
     EntityUnavailability,
     ResourceType,
+    TimeWindow,
 )
 
 
@@ -23,6 +24,17 @@ def _validate_optional_slots(slots: list[int] | None) -> list[int] | None:
     return slots
 
 
+def _clean_co_person_ids(values: list[str]) -> list[str]:
+    """Strip, reject blank entries, and deduplicate requested co-instructor IDs."""
+    cleaned: list[str] = []
+    for item in values:
+        value = item.strip()
+        if not value:
+            raise ValueError("co_person_ids cannot contain empty or whitespace-only identifiers.")
+        cleaned.append(value)
+    return _dedupe_preserve_order(cleaned)
+
+
 def _dedupe_preserve_order(values: list) -> list:
     """Return unique items preserving their first-seen order."""
     seen: set = set()
@@ -34,13 +46,130 @@ def _dedupe_preserve_order(values: list) -> list:
     return deduped
 
 
+class DraftPersonRequest(BaseModel):
+    """A NEW instructor proposed within one request, identified only by `client_ref`.
+
+    The caller never supplies a persistent ID. `client_ref` is a short label that
+    identifies this draft inside this request (so the activity can point at it);
+    Python resolves it and generates the stable `Person.id` itself.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_ref: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    role: str = Field(default="faculty", min_length=1)
+    availability: list[TimeWindow] = Field(default_factory=list)
+    use_institution_default_availability: bool = False
+
+    @field_validator("client_ref", "name", "role")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        """Reject whitespace-only draft text fields."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Draft person text fields cannot be empty or whitespace only.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _reject_contradictory_availability(self) -> "DraftPersonRequest":
+        """Explicit windows and the institution default are mutually exclusive."""
+        if self.availability and self.use_institution_default_availability:
+            raise ValueError(
+                f"Draft person '{self.client_ref}' specifies explicit availability windows and "
+                "also requests the institution default; choose exactly one."
+            )
+        return self
+
+
+class DraftGroupRequest(BaseModel):
+    """A NEW student group proposed within one request, identified only by `client_ref`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_ref: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    size: int = Field(gt=0)
+    availability: list[TimeWindow] = Field(default_factory=list)
+    use_institution_default_availability: bool = False
+
+    @field_validator("client_ref", "name")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        """Reject whitespace-only draft text fields."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Draft group text fields cannot be empty or whitespace only.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _reject_contradictory_availability(self) -> "DraftGroupRequest":
+        """Explicit windows and the institution default are mutually exclusive."""
+        if self.availability and self.use_institution_default_availability:
+            raise ValueError(
+                f"Draft group '{self.client_ref}' specifies explicit availability windows and "
+                "also requests the institution default; choose exactly one."
+            )
+        return self
+
+
+class CatalogAdditionsRequest(BaseModel):
+    """Draft people and student groups to introduce alongside one new activity.
+
+    There is no `resources` field: a proposal may introduce instructors and student
+    groups, never rooms or equipment.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    people: list[DraftPersonRequest] = Field(default_factory=list)
+    groups: list[DraftGroupRequest] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_unique_client_refs(self) -> "CatalogAdditionsRequest":
+        """Reject duplicate client_refs, which would make activity references ambiguous."""
+        seen: set[str] = set()
+        for draft in (*self.people, *self.groups):
+            if draft.client_ref in seen:
+                raise ValueError(
+                    f"Duplicate client_ref '{draft.client_ref}' in catalog_additions; "
+                    "every draft entity needs its own unique reference."
+                )
+            seen.add(draft.client_ref)
+        return self
+
+    def client_refs(self) -> set[str]:
+        """Return every client_ref declared in this request."""
+        return {draft.client_ref for draft in (*self.people, *self.groups)}
+
+    def person_refs(self) -> set[str]:
+        """Return the client_refs of draft people only."""
+        return {draft.client_ref for draft in self.people}
+
+    def group_refs(self) -> set[str]:
+        """Return the client_refs of draft groups only."""
+        return {draft.client_ref for draft in self.groups}
+
+
 class AddActivityRequest(BaseModel):
-    """Request to schedule a brand-new activity without moving existing ones."""
+    """Request to schedule a brand-new activity without moving existing ones.
+
+    Instructors and the student group are each given EITHER by an existing
+    persistent ID (`person_id` / `co_person_ids` / `group_id`) or by a draft
+    `client_ref` declared in `catalog_additions` (`person_ref` / `co_person_refs`
+    / `group_ref`). An existing entity is always addressed by its real ID, never by
+    name, so an ambiguous name can never be silently treated as a new entity.
+    """
 
     activity_id: str | None = Field(default=None, min_length=1)
     title: str = Field(min_length=1)
-    person_id: str = Field(min_length=1)
-    group_id: str = Field(min_length=1)
+    person_id: str | None = Field(default=None, min_length=1)
+    person_ref: str | None = Field(default=None, min_length=1)
+    co_person_ids: list[str] = Field(default_factory=list)
+    co_person_refs: list[str] = Field(default_factory=list)
+    group_id: str | None = Field(default=None, min_length=1)
+    group_ref: str | None = Field(default=None, min_length=1)
+    catalog_additions: CatalogAdditionsRequest | None = None
     duration_slots: int = Field(gt=0, le=SLOTS_PER_DAY)
     required_resource_type: ResourceType
     additional_resource_types: list[ResourceType] = Field(default_factory=list)
@@ -50,6 +179,74 @@ class AddActivityRequest(BaseModel):
     preferred_additional_resource_ids: list[str] = Field(default_factory=list)
     required_days: list[DayOfWeek] = Field(default_factory=list)
     required_start_slots: list[int] = Field(default_factory=list)
+
+    @field_validator("co_person_ids")
+    @classmethod
+    def _check_co_person_ids(cls, values: list[str]) -> list[str]:
+        """Normalize requested co-instructor IDs for a brand-new activity."""
+        return _clean_co_person_ids(values)
+
+    @field_validator("co_person_refs")
+    @classmethod
+    def _check_co_person_refs(cls, values: list[str]) -> list[str]:
+        """Normalize draft co-instructor references."""
+        return _clean_co_person_ids(values)
+
+    @model_validator(mode="after")
+    def _validate_instructor_and_group_references(self) -> "AddActivityRequest":
+        """Enforce exactly one source per instructor/group and resolvable draft refs."""
+        if (self.person_id is None) == (self.person_ref is None):
+            raise ValueError(
+                "Specify exactly one of person_id (an existing instructor) or person_ref "
+                "(a draft instructor declared in catalog_additions)."
+            )
+        if (self.group_id is None) == (self.group_ref is None):
+            raise ValueError(
+                "Specify exactly one of group_id (an existing student group) or group_ref "
+                "(a draft student group declared in catalog_additions)."
+            )
+        if self.person_id is not None and self.person_id in self.co_person_ids:
+            raise ValueError(
+                f"co_person_ids must not repeat the primary person_id '{self.person_id}'."
+            )
+        if self.person_ref is not None and self.person_ref in self.co_person_refs:
+            raise ValueError(
+                f"co_person_refs must not repeat the primary person_ref '{self.person_ref}'."
+            )
+
+        declared_person_refs = (
+            self.catalog_additions.person_refs() if self.catalog_additions else set()
+        )
+        declared_group_refs = (
+            self.catalog_additions.group_refs() if self.catalog_additions else set()
+        )
+        if self.person_ref is not None and self.person_ref not in declared_person_refs:
+            raise ValueError(
+                f"person_ref '{self.person_ref}' is not declared in catalog_additions.people."
+            )
+        if self.group_ref is not None and self.group_ref not in declared_group_refs:
+            raise ValueError(
+                f"group_ref '{self.group_ref}' is not declared in catalog_additions.groups."
+            )
+        unknown_co_refs = sorted(set(self.co_person_refs) - declared_person_refs)
+        if unknown_co_refs:
+            raise ValueError(
+                f"co_person_refs {unknown_co_refs} are not declared in catalog_additions.people."
+            )
+
+        if self.catalog_additions is not None:
+            used_refs: set[str] = set(self.co_person_refs)
+            if self.person_ref:
+                used_refs.add(self.person_ref)
+            if self.group_ref:
+                used_refs.add(self.group_ref)
+            orphan_refs = sorted(self.catalog_additions.client_refs() - used_refs)
+            if orphan_refs:
+                raise ValueError(
+                    f"catalog_additions declares unused draft entities {orphan_refs}; every "
+                    "draft instructor or group must be referenced by the new activity."
+                )
+        return self
 
     @field_validator("preferred_start_slots")
     @classmethod
@@ -80,6 +277,7 @@ class UpdateActivityRequest(BaseModel):
     activity_id: str = Field(min_length=1)
     title: str | None = Field(default=None, min_length=1)
     person_id: str | None = Field(default=None, min_length=1)
+    co_person_ids: list[str] | None = None
     group_id: str | None = Field(default=None, min_length=1)
     duration_slots: int | None = Field(default=None, gt=0, le=SLOTS_PER_DAY)
     required_resource_type: ResourceType | None = None
@@ -116,6 +314,14 @@ class UpdateActivityRequest(BaseModel):
                 raise ValueError("Resource ID list cannot contain empty strings.")
             cleaned_list.append(cleaned)
         return _dedupe_preserve_order(cleaned_list)
+
+    @field_validator("co_person_ids")
+    @classmethod
+    def _check_co_person_ids(cls, values: list[str] | None) -> list[str] | None:
+        """Normalize optional co-instructor IDs; None means 'leave unchanged'."""
+        if values is None:
+            return None
+        return _clean_co_person_ids(values)
 
     @field_validator("preferred_days")
     @classmethod
@@ -157,6 +363,7 @@ class UpdateActivityRequest(BaseModel):
         updatable_fields = (
             self.title,
             self.person_id,
+            self.co_person_ids,
             self.group_id,
             self.duration_slots,
             self.required_resource_type,
@@ -180,6 +387,14 @@ class UpdateActivityRequest(BaseModel):
             raise ValueError(
                 "Cannot specify preferred_additional_resource_ids when "
                 "additional_resource_types is empty."
+            )
+        if (
+            self.co_person_ids is not None
+            and self.person_id is not None
+            and self.person_id in self.co_person_ids
+        ):
+            raise ValueError(
+                f"co_person_ids must not repeat the primary person_id '{self.person_id}'."
             )
         return self
 

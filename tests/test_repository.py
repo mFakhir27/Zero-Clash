@@ -271,8 +271,15 @@ def test_reset_to_seed_restores_revision_and_invalidates_pending(tmp_path: Path)
     with pytest.raises(StaleProposalError):
         repo.commit_proposal("prop_pending", actor="judge")
 
+    # The change history is append-only: a reset records what it did and must NOT
+    # destroy the audit trail of the revisions that preceded it.
     history = repo.list_history()
-    assert len(history) == 1
+    assert [entry.operation for entry in history] == ["SEED", OperationType.ADD, "RESET"]
     assert history[0].revision_number == 1
-    assert history[0].operation == "RESET"
-    assert history[0].actor == "judge"
+    assert history[1].revision_number == 2
+    assert history[1].proposal_id == "prop_1"
+
+    reset_entry = history[-1]
+    assert reset_entry.revision_number == 1
+    assert reset_entry.operation == "RESET"
+    assert reset_entry.actor == "judge"

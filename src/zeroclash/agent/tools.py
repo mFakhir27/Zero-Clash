@@ -25,6 +25,7 @@ from zeroclash.domain.models import (
     ScheduleProposal,
     ScheduleState,
     TimeWindow,
+    activity_instructor_ids,
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
@@ -231,8 +232,20 @@ def build_tool_declarations() -> list[dict[str, Any]]:
                 "that case. Use required_days/required_start_slots ONLY for explicit mandatory "
                 "day/time wording (e.g. 'on Tuesday', 'must be Tuesday'); use preferred_days/"
                 "preferred_start_slots for soft preferences the solver may leave unsatisfied. "
-                "Resolves entities by exact IDs from get_schedule_overview. Does NOT commit or "
-                "approve the proposal, and never modifies an existing activity."
+                "INSTRUCTORS AND GROUP: give EITHER an existing exact ID from "
+                "get_schedule_overview (person_id / co_person_ids / group_id) OR a draft reference "
+                "(person_ref / co_person_refs / group_ref) naming a client_ref you declare in "
+                "catalog_additions. Use co_person_ids/co_person_refs for co-taught sessions with "
+                "several instructors. NEW PEOPLE AND GROUPS: when an instructor or student group "
+                "does not exist yet, declare it in catalog_additions with a short client_ref of "
+                "your choosing (e.g. 'zainab'); NEVER invent a persistent database ID — Python "
+                "generates every real ID and commits the new records together with the activity as "
+                "ONE revision, or not at all. Every draft must supply either explicit availability "
+                "windows or use_institution_default_availability=true; if you do not know an "
+                "instructor's availability, ask the user instead of guessing. A draft whose name "
+                "matches an existing record is rejected as ambiguous: reference the existing ID "
+                "instead. catalog_additions cannot add rooms or equipment. Does NOT commit or "
+                "approve the proposal, and never modifies an existing activity or catalog record."
             ),
             "parameters": _build_tool_parameters(AddActivityRequest),
         },
@@ -1001,6 +1014,13 @@ class AgentToolExecutor:
             assign = assign_by_act.get(act.id)
             person = people_by_id.get(act.person_id)
             group = groups_by_id.get(act.group_id)
+            co_person_ids = [
+                pid for pid in activity_instructor_ids(act) if pid != act.person_id
+            ]
+            co_person_names = [
+                people_by_id[pid].name if pid in people_by_id else pid
+                for pid in co_person_ids
+            ]
             prim_res = resources_by_id.get(assign.resource_id) if assign else None
             add_names = (
                 [
@@ -1016,6 +1036,9 @@ class AgentToolExecutor:
                     "title": act.title,
                     "person_id": act.person_id,
                     "person_name": person.name if person else act.person_id,
+                    "co_person_ids": co_person_ids,
+                    "co_person_names": co_person_names,
+                    "instructor_count": 1 + len(co_person_ids),
                     "group_id": act.group_id,
                     "group_name": group.name if group else act.group_id,
                     "duration_slots": act.duration_slots,
@@ -1055,6 +1078,12 @@ class AgentToolExecutor:
                 "operating_hours": "08:00-18:00 (slot 0=08:00, slot 10=13:00, slot 20=18:00)",
                 "friday_jummah_break": "FRI slots [10, 11, 12] (13:00-14:30) blocked",
             },
+            "co_teaching": (
+                "An activity has exactly one primary instructor (person_id) and may have "
+                "additional co-instructors (co_person_ids). Every listed instructor must be "
+                "simultaneously free for the activity's whole duration; OR-Tools and the "
+                "independent validator both enforce this."
+            ),
             "people": [
                 {
                     "id": p.id,

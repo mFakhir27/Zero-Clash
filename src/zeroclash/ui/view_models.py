@@ -34,6 +34,7 @@ from zeroclash.domain import (
     ScheduleProposal,
     ScheduleState,
     ZeroClashError,
+    activity_instructor_ids,
 )
 from zeroclash.repository.base import ScheduleRepository
 from zeroclash.repository.local_json import LocalJsonRepository
@@ -366,6 +367,8 @@ class TimetableCardView:
     group_name: str = ""
     person_id: str = ""
     person_name: str = ""
+    co_person_ids: tuple[str, ...] = ()
+    co_person_names: tuple[str, ...] = ()
     resource_id: str = ""
     resource_name: str = ""
     resource_capacity: int = 0
@@ -386,11 +389,25 @@ class DayColumnView:
     cards: tuple[TimetableCardView, ...]
 
 
+def _co_instructor_names(
+    activity: Activity,
+    people_by_id: dict[str, Any],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return an activity's (co_person_ids, co_person_names), resolving names where known."""
+    co_ids = tuple(
+        pid for pid in activity_instructor_ids(activity) if pid != activity.person_id
+    )
+    co_names = tuple(
+        people_by_id[pid].name if pid in people_by_id else pid for pid in co_ids
+    )
+    return co_ids, co_names
+
+
 def _matches_entity_filter(
     *,
     view_filter: str,
     group_id: str,
-    person_id: str,
+    instructor_ids: Sequence[str],
     resource_ids: Sequence[str],
     primary_capacity: int,
     min_room_capacity: int,
@@ -402,7 +419,9 @@ def _matches_entity_filter(
     if view_filter.startswith("GROUP:"):
         return group_id == view_filter.split(":", 1)[1]
     if view_filter.startswith("PERSON:"):
-        return person_id == view_filter.split(":", 1)[1]
+        # A faculty filter must surface activities this person CO-teaches, not only
+        # the ones where they are the primary instructor.
+        return view_filter.split(":", 1)[1] in instructor_ids
     if view_filter.startswith("RESOURCE:"):
         target_res = view_filter.split(":", 1)[1]
         return target_res in resource_ids
@@ -454,7 +473,7 @@ def build_timetable_grid(
         if not _matches_entity_filter(
             view_filter=view_filter,
             group_id=act.group_id,
-            person_id=act.person_id,
+            instructor_ids=activity_instructor_ids(act),
             resource_ids=all_res_ids,
             primary_capacity=prim_cap,
             min_room_capacity=min_room_capacity,
@@ -463,6 +482,7 @@ def build_timetable_grid(
 
         person = people_by_id.get(act.person_id)
         group = groups_by_id.get(act.group_id)
+        card_co_ids, card_co_names = _co_instructor_names(act, people_by_id)
         add_names = tuple(
             resources_by_id[rid].name if rid in resources_by_id else rid
             for rid in assign.additional_resource_ids
@@ -492,6 +512,8 @@ def build_timetable_grid(
                 group_name=group.name if group else act.group_id,
                 person_id=act.person_id,
                 person_name=person.name if person else act.person_id,
+                co_person_ids=card_co_ids,
+                co_person_names=card_co_names,
                 resource_id=assign.resource_id,
                 resource_name=prim_res.name if prim_res else assign.resource_id,
                 resource_capacity=prim_cap,
@@ -514,12 +536,17 @@ def build_timetable_grid(
             cand_act = prop_acts.get(act_id)
             g_id = cand_act.group_id if cand_act else diff_item.group_id
             p_id = cand_act.person_id if cand_act else diff_item.person_id
+            if cand_act is not None:
+                staged_co_ids, staged_co_names = _co_instructor_names(cand_act, people_by_id)
+            else:
+                staged_co_ids = tuple(diff_item.co_person_ids)
+                staged_co_names = tuple(diff_item.co_person_names)
             prim_res = resources_by_id.get(new_a.resource_id)
             prim_cap = prim_res.capacity if prim_res is not None else 0
             if not _matches_entity_filter(
                 view_filter=view_filter,
                 group_id=g_id,
-                person_id=p_id,
+                instructor_ids=[p_id, *staged_co_ids],
                 resource_ids=new_a.all_resource_ids(),
                 primary_capacity=prim_cap,
                 min_room_capacity=min_room_capacity,
@@ -542,6 +569,8 @@ def build_timetable_grid(
                     group_name=diff_item.group_name or g_id,
                     person_id=p_id,
                     person_name=diff_item.person_name or p_id,
+                    co_person_ids=staged_co_ids,
+                    co_person_names=staged_co_names,
                     resource_id=new_a.resource_id,
                     resource_name=prim_res.name if prim_res else new_a.resource_id,
                     resource_capacity=prim_cap,
@@ -692,6 +721,8 @@ def export_timetable_csv(state: ScheduleState) -> str:
             "person_id",
             "person_name",
             "person_role",
+            "co_person_ids",
+            "co_person_names",
             "primary_resource_id",
             "primary_resource_name",
             "primary_resource_capacity",
@@ -717,6 +748,9 @@ def export_timetable_csv(state: ScheduleState) -> str:
         act = activities_by_id.get(assign.activity_id)
         person = people_by_id.get(act.person_id) if act else None
         group = groups_by_id.get(act.group_id) if act else None
+        row_co_ids, row_co_names = (
+            _co_instructor_names(act, people_by_id) if act else ((), ())
+        )
         prim_res = resources_by_id.get(assign.resource_id)
         add_names = [
             resources_by_id[rid].name if rid in resources_by_id else rid
@@ -743,6 +777,8 @@ def export_timetable_csv(state: ScheduleState) -> str:
                 act.person_id if act else "",
                 person.name if person else (act.person_id if act else ""),
                 person.role if person else "",
+                ";".join(row_co_ids),
+                ";".join(row_co_names),
                 assign.resource_id,
                 prim_res.name if prim_res else assign.resource_id,
                 prim_res.capacity if prim_res else "",
@@ -756,6 +792,7 @@ def export_timetable_csv(state: ScheduleState) -> str:
             continue
         person = people_by_id.get(act.person_id)
         group = groups_by_id.get(act.group_id)
+        row_co_ids, row_co_names = _co_instructor_names(act, people_by_id)
         writer.writerow(
             [
                 state.revision_number,
@@ -775,6 +812,8 @@ def export_timetable_csv(state: ScheduleState) -> str:
                 act.person_id,
                 person.name if person else act.person_id,
                 person.role if person else "",
+                ";".join(row_co_ids),
+                ";".join(row_co_names),
                 "",
                 "",
                 "",
@@ -811,12 +850,17 @@ def export_printable_timetable_html(state: ScheduleState) -> str:
                     if card.additional_resource_names
                     else ""
                 )
+                instructor_text = esc(card.person_name)
+                if card.co_person_names:
+                    instructor_text += " + " + ", ".join(
+                        esc(name) for name in card.co_person_names
+                    )
                 cards_html.append(
                     f'<div class="card">'
                     f'<div class="meta"><span class="grp">{esc(card.group_name)}</span> '
                     f'<span>{esc(card.time_range)}</span></div>'
                     f'<div class="title">{esc(card.title)}</div>'
-                    f'<div class="person">{esc(card.person_name)}</div>'
+                    f'<div class="person">{instructor_text}</div>'
                     f'<div class="room">{esc(card.resource_name)}{equip}</div>'
                     f"</div>"
                 )
@@ -892,12 +936,14 @@ def format_activity_summary_table(state: ScheduleState) -> list[dict[str, Any]]:
             if assign
             else []
         )
+        _, row_co_names = _co_instructor_names(act, people_by_id)
         rows.append(
             {
                 "Activity ID": act.id,
                 "Course / Lab Title": act.title,
                 "Section": group.name if group else act.group_id,
                 "Instructor": person.name if person else act.person_id,
+                "Co-Instructors": ", ".join(row_co_names) or "—",
                 "Duration": f"{act.duration_slots * 30} min ({act.duration_slots} slots)",
                 "Required Room Type": act.required_resource_type.value,
                 "Equipment": ", ".join(rt.value for rt in act.additional_resource_types) or "—",

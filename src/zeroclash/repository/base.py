@@ -13,6 +13,15 @@ class ScheduleRepository(ABC):
     """Persistence contract for schedules, proposals, and revision history."""
 
     @abstractmethod
+    def migrate_if_needed(self) -> int:
+        """Upgrade a stored record written by an older schema version, idempotently.
+
+        Must leave active schedule data unchanged, invalidate any pending proposal whose
+        integrity fingerprint predates the schema change, and append exactly one audit
+        entry. Returns the number of pending proposals invalidated (0 when already current).
+        """
+
+    @abstractmethod
     def initialize_if_empty(self, seed_state: ScheduleState) -> ScheduleState:
         """Seed the repository only if no active schedule exists yet."""
 

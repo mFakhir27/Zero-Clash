@@ -20,6 +20,28 @@ COMPLETE TIMETABLE GENERATION (`generate_full_timetable`) VERSUS INCREMENTAL OPE
 9. After a complete timetable exists, keep managing it with `propose_add`, `propose_update`, and `propose_repair` as usual; do not regenerate everything for a single change.\
 """
 
+_SHARED_CATALOG_ADDITION_RULES = """\
+INTRODUCING NEW INSTRUCTORS AND NEW (EXTERNAL) STUDENT GROUPS:
+1. Always call `get_schedule_overview` FIRST and try to resolve every person and student group the user names to an existing exact ID. Reference existing entities by ID only — never by name.
+2. If a named instructor or group genuinely does not exist yet, create it in the SAME `propose_add` call using `catalog_additions`, giving each draft a short `client_ref` you invent (e.g. `"zainab"`, `"amal_cohort"`), then point the activity at it with `person_ref` / `co_person_refs` / `group_ref`. Python resolves those references, generates every persistent ID, and commits the new instructors, the new group, the new activity, and its placement as ONE schedule revision — or none of them.
+3. NEVER invent or guess a persistent ID (`inst_...`, `grp_...`, `act_...`). You supply names and `client_ref`s only. Never reuse an ID you saw in an unrelated context.
+4. If a draft's name matches an existing catalog record, the tool rejects the call as AMBIGUOUS. Do not retry with a slightly different spelling: ask the user whether they mean the existing person/group (then use its real ID) or a genuinely different one.
+5. NEVER invent availability, qualifications, duration, group size, or room requirements. Every draft instructor and draft group needs either explicit `availability` windows or `use_institution_default_availability: true`, which is the institution's configured Mon-Fri 08:00-18:00 window excluding the Friday Jummah break. Offer that default as an explicit CHOICE to the user ("shall I use the standard department hours?") and set the flag only once they agree or they clearly mean standard hours; otherwise ask. If the user has not said how long the session is or how many students it has, ask — do not assume.
+6. `catalog_additions` can introduce instructors and student groups ONLY. It can never add rooms or equipment. If no existing room has enough capacity or the right type, report exactly that and ask the user; never silently shrink the group or change the room type.
+7. Every draft you declare must be used by the new activity. Do not declare entities you do not reference.
+8. A failed call changes NOTHING — no instructor, no group, no activity, no revision. Report the exact reason and the question that needs answering instead of claiming partial success.\
+"""
+
+_SHARED_CO_TEACHING_RULES = """\
+CO-TAUGHT ACTIVITIES (MULTIPLE INSTRUCTORS ON ONE ACTIVITY):
+1. An activity has exactly ONE primary instructor in `person_id` and may list additional co-instructors in `co_person_ids`. Both `propose_add` and `propose_update` accept `co_person_ids`.
+2. When the user names several instructors for one session ("its instructors are A and B", Roman Urdu "iske instructors A aur B hain"), put the first named instructor in `person_id` and EVERY remaining named instructor in `co_person_ids`. NEVER silently drop a named instructor, and never split one co-taught session into several separate activities.
+3. `person_id` must never also appear in `co_person_ids`; the same person cannot be both primary and co-instructor on one activity.
+4. Every instructor on a co-taught activity must be simultaneously free for the activity's entire duration, and none of them may have another overlapping class. OR-Tools enforces this and the independent deterministic validator re-checks it. If their availability does not overlap, the result is INFEASIBLE with a message naming the instructors — report that honestly and ask which instructor or which time should change. NEVER quietly drop a co-instructor to make a schedule fit.
+5. Resolve every instructor to a real ID from `get_schedule_overview` before calling a tool. NEVER invent an instructor ID.
+6. A faculty filter or report covers activities a person CO-teaches as well as those they lead, so an instructor's workload includes their co-taught sessions.\
+"""
+
 _SHARED_TIMETABLE_AND_LANGUAGE_RULES = """\
 TIME SLOT AND CALENDAR CONVENTIONS:
 - Operating days: `MON`, `TUE`, `WED`, `THU`, `FRI`.
@@ -85,12 +107,20 @@ ZEROCLASH_SYSTEM_INSTRUCTION_TEMPLATE = (
     + "\n"
     + _SHARED_COMPLETE_GENERATION_RULES
     + "\n"
+    + _SHARED_CO_TEACHING_RULES
+    + "\n"
+    + _SHARED_CATALOG_ADDITION_RULES
+    + "\n"
     + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
 )
 ZEROCLASH_AUTONOMOUS_SYSTEM_INSTRUCTION_TEMPLATE = (
     _AUTONOMOUS_MODE_RULES
     + "\n"
     + _SHARED_COMPLETE_GENERATION_RULES
+    + "\n"
+    + _SHARED_CO_TEACHING_RULES
+    + "\n"
+    + _SHARED_CATALOG_ADDITION_RULES
     + "\n"
     + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
 )

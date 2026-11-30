@@ -23,9 +23,14 @@ from zeroclash.domain.models import (
     SLOTS_PER_DAY,
     Activity,
     Assignment,
+    CatalogAdditions,
     DayOfWeek,
+    Group,
     OperationType,
+    Person,
+    Resource,
     ScheduleState,
+    activity_instructor_ids,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
     resolve_updated_preferences,
@@ -42,6 +47,8 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "end_of_day_bound_le_20",
     "assignment_duration_matches_activity",
     "no_person_overlap",
+    "co_instructors_distinct_and_resolvable",
+    "co_instructor_simultaneous_availability_respected",
     "no_group_overlap",
     "no_resource_overlap",
     "resource_capacity_sufficient",
@@ -55,6 +62,9 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "friday_jummah_break_respected",
     "institution_timezone_asia_karachi",
     "operation_preservation_policy",
+    "existing_catalog_records_preserved",
+    "candidate_catalog_additions_authorized",
+    "no_unauthorized_resource_additions",
     "explicit_required_day_slot_constraints_respected",
     "generation_activity_catalog_preserved",
     "generation_all_required_activities_scheduled_exactly_once",
@@ -73,16 +83,150 @@ class ValidationResult(BaseModel):
 
 def _activity_core_signature(
     activity: Activity,
-) -> tuple[str, str, str, int, str, tuple[str, ...]]:
-    """Return comparable core definition tuple for activity preservation checks."""
+) -> tuple[str, str, tuple[str, ...], str, int, str, tuple[str, ...]]:
+    """Return comparable core definition tuple for activity preservation checks.
+
+    Co-instructors are part of an activity's core definition, so silently adding or
+    removing one is a definition change that preservation checks must detect.
+    """
     return (
         activity.title,
         activity.person_id,
+        tuple(activity.co_person_ids),
         activity.group_id,
         activity.duration_slots,
         activity.required_resource_type.value,
         tuple(rt.value for rt in activity.additional_resource_types),
     )
+
+
+def _canonical_entity_map(
+    entities: list[Person] | list[Group] | list[Resource],
+) -> dict[str, dict[str, Any]]:
+    """Return {entity_id: canonical JSON dump} for byte-exact comparison.
+
+    Deliberately an ID-keyed mapping of serialized dicts rather than a set of model
+    instances: Pydantic models are not hashable, and comparing canonical dumps detects
+    a field-level edit to an existing record that identity comparison would miss.
+    """
+    return {entity.id: entity.model_dump(mode="json") for entity in entities}
+
+
+def _check_catalog_integrity(
+    baseline_state: ScheduleState,
+    candidate_state: ScheduleState,
+    operation: OperationType,
+    catalog_additions: CatalogAdditions | None,
+    errors: list[str],
+) -> None:
+    """Verify the candidate's catalog differs from the baseline only as authorized.
+
+    Covers three invariants for every operation:
+
+    * `existing_catalog_records_preserved` - no existing person, student group, or
+      resource may be removed or edited by a scheduling proposal.
+    * `candidate_catalog_additions_authorized` - new people/groups must match the
+      proposal's persisted `CatalogAdditions` exactly, and each must be referenced by a
+      newly added activity. With no `CatalogAdditions` the authorized set is empty, so
+      an operation that smuggles catalog changes into `proposed_state` is rejected.
+    * `no_unauthorized_resource_additions` - a proposal may never invent a room or a
+      piece of equipment.
+    """
+    authorized_people = (
+        _canonical_entity_map(catalog_additions.people) if catalog_additions else {}
+    )
+    authorized_groups = (
+        _canonical_entity_map(catalog_additions.groups) if catalog_additions else {}
+    )
+
+    collections: tuple[tuple[str, Any, Any, dict[str, dict[str, Any]]], ...] = (
+        ("person", baseline_state.people, candidate_state.people, authorized_people),
+        ("student group", baseline_state.groups, candidate_state.groups, authorized_groups),
+        ("resource", baseline_state.resources, candidate_state.resources, {}),
+    )
+
+    for label, base_items, cand_items, authorized in collections:
+        base_map = _canonical_entity_map(base_items)
+        cand_map = _canonical_entity_map(cand_items)
+
+        removed = sorted(set(base_map) - set(cand_map))
+        if removed:
+            errors.append(
+                f"{operation.value} removed existing {label} record(s) {removed}; a scheduling "
+                "proposal may never delete catalog records."
+            )
+
+        modified = sorted(
+            entity_id
+            for entity_id in (set(base_map) & set(cand_map))
+            if base_map[entity_id] != cand_map[entity_id]
+        )
+        if modified:
+            errors.append(
+                f"{operation.value} modified existing {label} record(s) {modified}; a scheduling "
+                "proposal may never edit catalog records."
+            )
+
+        added = sorted(set(cand_map) - set(base_map))
+        if not authorized:
+            if added:
+                errors.append(
+                    f"{operation.value} introduced unauthorized new {label} record(s) {added}; "
+                    f"this operation authorizes no new {label} records."
+                )
+            continue
+
+        unauthorized = sorted(set(added) - set(authorized))
+        if unauthorized:
+            errors.append(
+                f"{operation.value} introduced {label} record(s) {unauthorized} that are not "
+                "listed in the proposal's authorized catalog additions."
+            )
+        absent = sorted(set(authorized) - set(added))
+        if absent:
+            errors.append(
+                f"Authorized new {label} record(s) {absent} are missing from the candidate state."
+            )
+        for entity_id in sorted(set(added) & set(authorized)):
+            if cand_map[entity_id] != authorized[entity_id]:
+                errors.append(
+                    f"New {label} record '{entity_id}' in the candidate state does not match the "
+                    "authorized catalog addition it claims to be."
+                )
+
+    if catalog_additions is None or catalog_additions.is_empty:
+        return
+
+    if operation != OperationType.ADD:
+        errors.append(
+            f"Catalog additions are only supported by the ADD operation, not {operation.value}."
+        )
+        return
+
+    baseline_activity_ids = {activity.id for activity in baseline_state.activities}
+    added_activities = [
+        activity
+        for activity in candidate_state.activities
+        if activity.id not in baseline_activity_ids
+    ]
+    referenced_people: set[str] = set()
+    referenced_groups: set[str] = set()
+    for activity in added_activities:
+        referenced_people.update(activity_instructor_ids(activity))
+        referenced_groups.add(activity.group_id)
+
+    orphan_people = sorted(catalog_additions.person_ids() - referenced_people)
+    if orphan_people:
+        errors.append(
+            f"New instructor record(s) {orphan_people} are not referenced by any newly added "
+            "activity, which would leave orphan catalog entries."
+        )
+    orphan_groups = sorted(catalog_additions.group_ids() - referenced_groups)
+    if orphan_groups:
+        errors.append(
+            f"New student group record(s) {orphan_groups} are not referenced by any newly added "
+            "activity, which would leave orphan catalog entries."
+        )
 
 
 def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]) -> None:
@@ -373,6 +517,7 @@ def _check_preservation_policy(
                 for fname in (
                     "title",
                     "person_id",
+                    "co_person_ids",
                     "group_id",
                     "duration_slots",
                     "required_resource_type",
@@ -475,10 +620,24 @@ def validate_schedule(
     locked_activity_ids: set[str] | list[str] | None = None,
     required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
     required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
+    catalog_additions: CatalogAdditions | None = None,
 ) -> ValidationResult:
-    """Independently verify all hard scheduling constraints and operation policies."""
+    """Independently verify all hard scheduling constraints and operation policies.
+
+    `catalog_additions`, when given, is the exact set of new people and student groups
+    this proposal is authorized to introduce. Anything else appearing in, missing from,
+    or edited in the candidate's catalog is an error.
+    """
     errors: list[str] = []
     warnings: list[str] = []
+
+    _check_catalog_integrity(
+        baseline_state=baseline_state,
+        candidate_state=candidate_state,
+        operation=operation,
+        catalog_additions=catalog_additions,
+        errors=errors,
+    )
 
     blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
         extra_unavailability
@@ -524,6 +683,32 @@ def validate_schedule(
             errors.append(
                 f"Activity '{activity.id}' references missing person '{activity.person_id}'."
             )
+
+        # co_instructors_distinct_and_resolvable: the primary instructor must not be
+        # repeated in co_person_ids, co_person_ids must hold no duplicates, and every
+        # co-instructor must resolve to a real Person record.
+        if activity.person_id in activity.co_person_ids:
+            errors.append(
+                f"Activity '{activity.id}' lists its primary instructor "
+                f"'{activity.person_id}' again in co_person_ids."
+            )
+        if len(set(activity.co_person_ids)) != len(activity.co_person_ids):
+            errors.append(
+                f"Activity '{activity.id}' has duplicate co_person_ids entries: "
+                f"{activity.co_person_ids}."
+            )
+        instructor_ids = activity_instructor_ids(activity)
+        instructors: list[Any] = []
+        for instructor_id in instructor_ids:
+            resolved_instructor = people_by_id.get(instructor_id)
+            if resolved_instructor is None:
+                if instructor_id != activity.person_id:
+                    errors.append(
+                        f"Activity '{activity.id}' references missing co-instructor "
+                        f"'{instructor_id}'."
+                    )
+                continue
+            instructors.append(resolved_instructor)
 
         group = groups_by_id.get(activity.group_id)
         if group is None:
@@ -641,7 +826,8 @@ def validate_schedule(
 
         # Slot-by-slot availability, Jummah break, and overlap checks.
         jummah_violation_reported = False
-        person_avail_violation_reported = False
+        person_avail_reported: set[str] = set()
+        person_overlap_reported: set[str] = set()
         group_avail_violation_reported = False
         primary_avail_violation_reported = False
         add_avail_reported: set[str] = set()
@@ -657,18 +843,31 @@ def validate_schedule(
 
             day_slot = (assignment.day, slot)
 
-            if person is not None and day_slot not in person_avail_map[person.id]:
-                if not person_avail_violation_reported:
-                    role_label = (
-                        "Visiting faculty"
-                        if person.role == "visiting_faculty"
-                        else "Faculty"
-                    )
+            # person_availability_respected / visiting_faculty_availability_respected /
+            # co_instructor_simultaneous_availability_respected: EVERY instructor must be
+            # free for every slot the activity occupies.
+            for instructor in instructors:
+                if day_slot in person_avail_map[instructor.id]:
+                    continue
+                if instructor.id in person_avail_reported:
+                    continue
+                person_avail_reported.add(instructor.id)
+                role_label = (
+                    "Visiting faculty"
+                    if instructor.role == "visiting_faculty"
+                    else "Faculty"
+                )
+                if instructor.id == activity.person_id:
                     errors.append(
-                        f"{role_label} '{person.name}' is unavailable on {assignment.day.value} "
+                        f"{role_label} '{instructor.name}' is unavailable on {assignment.day.value} "
                         f"slot {slot} for '{activity.id}'."
                     )
-                    person_avail_violation_reported = True
+                else:
+                    errors.append(
+                        f"Co-instructor {role_label.lower()} '{instructor.name}' is unavailable "
+                        f"on {assignment.day.value} slot {slot} for '{activity.id}', so not all "
+                        "assigned instructors are simultaneously available."
+                    )
 
             if group is not None and day_slot not in group_avail_map[group.id]:
                 if not group_avail_violation_reported:
@@ -695,14 +894,18 @@ def validate_schedule(
                         )
                         add_avail_reported.add(add_res_id)
 
-            if person is not None:
-                p_key = (person.id, assignment.day, slot)
+            # no_person_overlap: checked per instructor, so a co-instructor who is already
+            # teaching elsewhere in this slot is caught independently of the solver.
+            for instructor in instructors:
+                p_key = (instructor.id, assignment.day, slot)
                 if p_key in person_slots:
                     other_id = person_slots[p_key]
-                    errors.append(
-                        f"Instructor overlap for '{person.name}' on {assignment.day.value} slot {slot}: "
-                        f"'{other_id}' and '{activity.id}'."
-                    )
+                    if other_id != activity.id and instructor.id not in person_overlap_reported:
+                        person_overlap_reported.add(instructor.id)
+                        errors.append(
+                            f"Instructor overlap for '{instructor.name}' on {assignment.day.value} "
+                            f"slot {slot}: '{other_id}' and '{activity.id}'."
+                        )
                 else:
                     person_slots[p_key] = activity.id
 

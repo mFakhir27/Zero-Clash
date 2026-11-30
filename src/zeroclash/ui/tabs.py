@@ -218,6 +218,10 @@ def _render_card_html(card: TimetableCardView) -> str:
         else ("#64748B" if card.badge_tone == "slate" else "#15803D")
     )
 
+    instructor_text = esc(card.person_name)
+    if card.co_person_names:
+        instructor_text += " + " + ", ".join(esc(n) for n in card.co_person_names)
+
     return (
         f'<div class="{card_cls}">'
         f'<div class="zc-card-top">'
@@ -225,7 +229,7 @@ def _render_card_html(card: TimetableCardView) -> str:
         f'<span style="color:#64748B;font-weight:600;">{esc(card.time_range)}</span>'
         f"</div>"
         f'<div class="zc-card-title">{esc(card.title)}</div>'
-        f'<div class="zc-card-person">{esc(card.person_name)}</div>'
+        f'<div class="zc-card-person">{instructor_text}</div>'
         f'<div class="zc-card-footer">'
         f'<span>{esc(card.resource_name)}{equip_suffix}</span>'
         f'<span style="color:{badge_color};font-weight:700;">{esc(card.badge_text)}</span>'
@@ -516,8 +520,8 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
     st.markdown("#### Complete Timetable Generator (`OperationType.GENERATE`)")
     st.caption(
         "Solves all required department courses, labs, and seminars together in a single OR-Tools CP-SAT "
-        "optimization and validates all 19 hard constraints before committing. Existing assigned timetables "
-        "are never overwritten unless explicitly authorized below."
+        "optimization and independently validates every hard constraint before committing. Existing assigned "
+        "timetables are never overwritten unless explicitly authorized below."
     )
 
     slot_opts = build_slot_options()
