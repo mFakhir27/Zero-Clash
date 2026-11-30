@@ -32,15 +32,26 @@ from zeroclash.repository.base import ScheduleRepository
 # Schema history:
 #   1 - original: activities had a single `person_id`.
 #   2 - adds `Activity.co_person_ids` (co-teaching) and proposal `catalog_additions`.
-CURRENT_SCHEMA_VERSION = 2
+# Stored-record schema history:
+#   v1 - original records, before co-teaching
+#   v2 - adds Activity.co_person_ids and ScheduleProposal.catalog_additions
+#   v3 - adds ScheduleState.profile (InstitutionProfile), ScheduleState.subject_requirements,
+#        Group academic metadata, and Activity.subject_requirement_id
+CURRENT_SCHEMA_VERSION = 3
 LEGACY_SCHEMA_VERSION = 1
+
+SCHEMA_VERSION_DESCRIPTIONS: dict[int, str] = {
+    2: "co-instructor support",
+    3: "institution profile and subject requirements",
+}
 
 
 class _LocalStoreDocument(BaseModel):
     """On-disk JSON structure storing active schedule, proposals, and change history.
 
     `schema_version` is absent from records written before co-teaching support, so it
-    defaults to the legacy version. Nothing in the read path ever rewrites it: only
+    defaults to the legacy version; SCHEMA_VERSION_DESCRIPTIONS records what each later
+    version added. Nothing in the read path ever rewrites it: only
     `migrate_if_needed()` advances a stored record, and only after it has detected the
     original version from the raw JSON.
     """
@@ -133,10 +144,15 @@ class LocalJsonRepository(ScheduleRepository):
                     actor="system",
                     summary=(
                         f"Migrated local schedule store from schema v{stored_version} to "
-                        f"v{CURRENT_SCHEMA_VERSION} (co-instructor support). Active schedule "
-                        f"data unchanged; {invalidated} pre-migration pending proposal(s) "
-                        "invalidated because their integrity fingerprints predate the "
-                        "schema change."
+                        f"v{CURRENT_SCHEMA_VERSION} ("
+                        + ", ".join(
+                            SCHEMA_VERSION_DESCRIPTIONS[version]
+                            for version in sorted(SCHEMA_VERSION_DESCRIPTIONS)
+                            if stored_version < version <= CURRENT_SCHEMA_VERSION
+                        )
+                        + f"). Active schedule data unchanged; {invalidated} "
+                        "pre-migration pending proposal(s) invalidated because their "
+                        "integrity fingerprints predate the schema change."
                     ),
                     moved_activity_ids=[],
                 )

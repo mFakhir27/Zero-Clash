@@ -22,13 +22,12 @@ from zeroclash.domain.exceptions import EntityNotFoundError, ScheduleValidationE
 from zeroclash.domain.models import (
     DAY_ORDER,
     DEFAULT_INSTITUTION_TIMEZONE,
-    JUMMA_BREAK_DAY,
-    JUMMA_BREAK_SLOTS,
     SLOTS_PER_DAY,
     Activity,
     Assignment,
     DayOfWeek,
     Group,
+    InstitutionProfile,
     OperationType,
     Person,
     Resource,
@@ -185,6 +184,7 @@ def _compute_valid_day_start_pairs(
     group: Group,
     person_avail: set[tuple[DayOfWeek, int]],
     group_avail: set[tuple[DayOfWeek, int]],
+    profile: InstitutionProfile,
     required_days: set[DayOfWeek] | None = None,
     required_start_slots: set[int] | None = None,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
@@ -223,6 +223,10 @@ def _compute_valid_day_start_pairs(
     act_pref_starts = set(activity.preferred_start_slots)
 
     for day_idx, day in enumerate(DAY_ORDER):
+        # Hard institution working week: a day the institution does not operate on is
+        # not schedulable at all.
+        if not profile.is_working_day(day):
+            continue
         if required_days is not None and day not in required_days:
             continue
         for start_slot in range(0, SLOTS_PER_DAY - activity.duration_slots + 1):
@@ -231,8 +235,10 @@ def _compute_valid_day_start_pairs(
             end_slot = start_slot + activity.duration_slots
             slots_range = range(start_slot, end_slot)
 
-            # Hard Friday Jummah break (13:00-14:30 -> slots 10, 11, 12).
-            if day == JUMMA_BREAK_DAY and any(s in JUMMA_BREAK_SLOTS for s in slots_range):
+            # Hard institution operating window and every declared break window
+            # (the default Pakistani profile declares the Friday 13:00-14:30 Jummah
+            # prayer break, so this is identical to the previous behavior for it).
+            if not profile.permits_placement(day, start_slot, activity.duration_slots):
                 continue
 
             if not all((day, s) in person_avail and (day, s) in group_avail for s in slots_range):
@@ -256,15 +262,49 @@ def _compute_valid_day_start_pairs(
     return valid_pairs, pref_table
 
 
-def _jummah_forbidden_pairs(duration_slots: int) -> list[tuple[int, int]]:
-    """Return all (FRI, start_slot) pairs whose duration intersects Friday slots 10, 11, 12."""
-    fri_idx = DAY_TO_INDEX[JUMMA_BREAK_DAY]
+def _working_day_indices(profile: InstitutionProfile) -> list[int]:
+    """Return the canonical day indices the institution actually operates on."""
+    return sorted(DAY_TO_INDEX[day] for day in profile.working_days)
+
+
+def _profile_forbidden_pairs(
+    profile: InstitutionProfile, duration_slots: int
+) -> list[tuple[int, int]]:
+    """Return every (day_idx, start_slot) pair the institution profile forbids outright.
+
+    This covers starts outside the daily operating window and any placement
+    intersecting a declared break window. It is stated to CP-SAT as an explicit
+    forbidden-assignment table in ADDITION to the allowed-assignment table, so a
+    profile violation is impossible even if the allowed table were ever widened.
+
+    Non-working days are excluded from `day_var`'s domain outright rather than listed
+    here, which keeps the search space of a five-day institution exactly as small as it
+    was before Saturday existed.
+    """
     forbidden: list[tuple[int, int]] = []
-    for start_slot in range(SLOTS_PER_DAY):
-        end_slot = start_slot + duration_slots
-        if any(s in JUMMA_BREAK_SLOTS for s in range(start_slot, end_slot)):
-            forbidden.append((fri_idx, start_slot))
+    for day_idx in _working_day_indices(profile):
+        day = DAY_ORDER[day_idx]
+        for start_slot in range(SLOTS_PER_DAY):
+            if not profile.permits_placement(day, start_slot, duration_slots):
+                forbidden.append((day_idx, start_slot))
     return forbidden
+
+
+def _institution_policy_label(profile: InstitutionProfile) -> str:
+    """Describe the institution's own time policy for an infeasibility explanation."""
+    parts = [
+        f"the {'/'.join(d.value for d in profile.working_days)} working week",
+        (
+            f"the {profile.day_start_slot}-{profile.day_end_slot} daily operating "
+            "window (slot indices)"
+        ),
+    ]
+    if profile.breaks:
+        parts.append(
+            "the break window(s) "
+            + ", ".join(f"{b.name} on {b.day.value}" for b in profile.breaks)
+        )
+    return ", ".join(parts)
 
 
 def _build_unchanged_var(
@@ -329,6 +369,8 @@ def _build_cp_model(
     required_start_slots_map: Mapping[str, set[int]] | None = None,
 ) -> tuple[_BuiltModel | None, str | None]:
     """Construct a fresh CP-SAT model encoding all hard constraints and move indicators."""
+    profile = state.profile
+    working_day_indices = _working_day_indices(profile)
     model = cp_model.CpModel()
     activity_vars: dict[str, _ActivityVars] = {}
     moved_vars: dict[str, cp_model.IntVar] = {}
@@ -386,6 +428,7 @@ def _build_cp_model(
             group=group,
             person_avail=simultaneous_person_avail,
             group_avail=group_avail_map[group.id],
+            profile=profile,
             required_days=req_days,
             required_start_slots=req_slots,
         )
@@ -399,30 +442,36 @@ def _build_cp_model(
                     + ") simultaneously"
                 )
             )
+            policy_label = _institution_policy_label(profile)
             if req_days or req_slots:
                 return None, (
                     "No feasible day/time window satisfies the explicit required "
                     f"day(s) {sorted(d.value for d in req_days) if req_days else 'any'} "
                     f"and/or start slot(s) {sorted(req_slots) if req_slots else 'any'} "
                     f"given the availability of {instructor_label}, the student group, "
-                    f"and Jummah break constraints for activity '{activity.id}'."
+                    f"and {policy_label} for activity '{activity.id}'."
                 )
             return None, (
                 "No feasible day/time window respects the availability of "
-                f"{instructor_label}, the student group, and the Jummah break "
+                f"{instructor_label}, the student group, and {policy_label} "
                 f"for activity '{activity.id}'."
             )
 
-        day_var = model.NewIntVar(0, len(DAY_ORDER) - 1, f"day_{activity.id}")
+        # day_var ranges over the institution's working days only: a non-working day is
+        # not merely forbidden, it is absent from the domain.
+        day_var = model.NewIntVarFromDomain(
+            cp_model.Domain.FromValues(working_day_indices), f"day_{activity.id}"
+        )
         start_var = model.NewIntVar(0, SLOTS_PER_DAY - 1, f"start_{activity.id}")
 
         # Explicit daily bound: start_slot + duration_slots <= 20.
         model.Add(start_var + activity.duration_slots <= SLOTS_PER_DAY)
 
-        # Explicit Friday Jummah break forbidden assignments.
-        jummah_pairs = _jummah_forbidden_pairs(activity.duration_slots)
-        if jummah_pairs:
-            model.AddForbiddenAssignments([day_var, start_var], jummah_pairs)
+        # Explicit institution working-week, operating-window, and break forbidden
+        # assignments.
+        forbidden_pairs = _profile_forbidden_pairs(profile, activity.duration_slots)
+        if forbidden_pairs:
+            model.AddForbiddenAssignments([day_var, start_var], forbidden_pairs)
 
         model.AddAllowedAssignments([day_var, start_var], valid_pairs)
 
@@ -432,7 +481,7 @@ def _build_cp_model(
         time_pref_vars[activity.id] = time_pref_var
 
         week_start = model.NewIntVar(
-            0, len(DAY_ORDER) * SLOT_STRIDE - 1, f"wstart_{activity.id}"
+            0, (max(working_day_indices) + 1) * SLOT_STRIDE - 1, f"wstart_{activity.id}"
         )
         model.Add(week_start == day_var * SLOT_STRIDE + start_var)
 

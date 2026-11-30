@@ -20,6 +20,7 @@ from zeroclash.domain import (
     EntityNotFoundError,
     EntityUnavailability,
     Group,
+    InstitutionProfile,
     OperationType,
     Person,
     ProposalStatus,
@@ -202,6 +203,7 @@ def test_single_instructor_preference_scoring_is_unchanged() -> None:
         group=group,
         person_avail=avail,
         group_avail=avail,
+        profile=InstitutionProfile(),
     )
     scores = {(day_idx, start): score for day_idx, start, score in pref_table}
     # MON (index 0), slot 0: activity day pref + person day pref + person window pref.
@@ -235,10 +237,20 @@ def test_co_instructor_preferences_are_scored_by_unanimity_not_by_sum() -> None:
     ]
 
     _, agree_table = _compute_valid_day_start_pairs(
-        activity=activity, persons=agreeing, group=group, person_avail=avail, group_avail=avail
+        activity=activity,
+        persons=agreeing,
+        group=group,
+        person_avail=avail,
+        group_avail=avail,
+        profile=InstitutionProfile(),
     )
     _, disagree_table = _compute_valid_day_start_pairs(
-        activity=activity, persons=disagreeing, group=group, person_avail=avail, group_avail=avail
+        activity=activity,
+        persons=disagreeing,
+        group=group,
+        person_avail=avail,
+        group_avail=avail,
+        profile=InstitutionProfile(),
     )
     agree_scores = {(d, s): sc for d, s, sc in agree_table}
     disagree_scores = {(d, s): sc for d, s, sc in disagree_table}

@@ -45,6 +45,8 @@ from zeroclash.ui.view_models import (
     format_history_rows,
     format_karachi_timestamp,
     format_trace_badges,
+    working_day_values,
+    working_week_label,
 )
 
 
@@ -276,11 +278,11 @@ def render_timetable_workspace_tab(
     with f_col3:
         selected_day_vals = st.multiselect(
             "Academic Days",
-            options=[d.value for d in DAY_ORDER],
-            default=[d.value for d in DAY_ORDER],
+            options=working_day_values(active_state.profile),
+            default=working_day_values(active_state.profile),
             key="zc_timetable_days",
             label_visibility="collapsed",
-            placeholder="All Days (MON-FRI)",
+            placeholder=f"All Days ({working_week_label(active_state.profile)})",
         )
     with f_col4:
         if st.button("Run Diagnostic", key="btn_run_diagnostic", width="stretch"):
@@ -335,7 +337,11 @@ def render_timetable_workspace_tab(
     render_staged_proposal_banner(active_state, pending_proposal)
 
     # 3. Weekly Timetable Grid
-    chosen_days = [DayOfWeek(d) for d in selected_day_vals] if selected_day_vals else list(DAY_ORDER)
+    chosen_days = (
+        [DayOfWeek(d) for d in selected_day_vals]
+        if selected_day_vals
+        else list(active_state.profile.working_days)
+    )
     grid_columns = build_timetable_grid(
         active_state,
         pending_proposal=pending_proposal,
@@ -565,7 +571,7 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
             with p_c1:
                 pin_days = st.multiselect(
                     "Mandatory Day(s)",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                 )
             with p_c2:
                 pin_slots = st.multiselect(
@@ -731,7 +737,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
                 add_equip_types = st.multiselect("Additional Portable Equipment", options=equip_types)
                 add_req_days = st.multiselect(
                     "Hard Required Day(s) (Mandatory)",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                 )
                 add_req_slots = st.multiselect(
                     "Hard Required Start Slot(s) (Mandatory)",
@@ -740,7 +746,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
                 )
                 add_pref_days = st.multiselect(
                     "Soft Preferred Day(s)",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                 )
                 add_pref_res = st.multiselect(
                     "Soft Preferred Room(s)",
@@ -809,7 +815,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
                 with u2:
                     upd_req_days = st.multiselect(
                         "Hard Required Day(s) (Mandatory)",
-                        options=[d.value for d in DAY_ORDER],
+                        options=working_day_values(active_state.profile),
                     )
                     upd_req_slots = st.multiselect(
                         "Hard Required Start Slot(s) (Mandatory)",
@@ -893,7 +899,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
             with r2:
                 rep_day = st.selectbox(
                     "Unavailable Day",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                     format_func=lambda dv: f"{dv} ({DAY_DISPLAY_NAMES[DayOfWeek(dv)]})",
                 )
                 s_c1, s_c2 = st.columns(2)

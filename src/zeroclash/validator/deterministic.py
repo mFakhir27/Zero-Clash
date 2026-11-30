@@ -17,19 +17,18 @@ from zeroclash.domain.disruption import (
     parse_extra_unavailability,
 )
 from zeroclash.domain.models import (
-    DEFAULT_INSTITUTION_TIMEZONE,
-    JUMMA_BREAK_DAY,
-    JUMMA_BREAK_SLOTS,
     SLOTS_PER_DAY,
     Activity,
     Assignment,
     CatalogAdditions,
     DayOfWeek,
     Group,
+    InstitutionProfile,
     OperationType,
     Person,
     Resource,
     ScheduleState,
+    SubjectRequirement,
     activity_instructor_ids,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
@@ -60,11 +59,18 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "group_availability_respected",
     "resource_operating_hours_respected",
     "friday_jummah_break_respected",
+    "institution_working_days_respected",
+    "institution_operating_window_respected",
+    "institution_break_windows_respected",
+    "institution_profile_preserved",
     "institution_timezone_asia_karachi",
+    "institution_timezone_matches_profile",
     "operation_preservation_policy",
     "existing_catalog_records_preserved",
     "candidate_catalog_additions_authorized",
     "no_unauthorized_resource_additions",
+    "subject_requirements_preserved",
+    "subject_requirement_references_valid",
     "explicit_required_day_slot_constraints_respected",
     "generation_activity_catalog_preserved",
     "generation_all_required_activities_scheduled_exactly_once",
@@ -110,6 +116,118 @@ def _canonical_entity_map(
     a field-level edit to an existing record that identity comparison would miss.
     """
     return {entity.id: entity.model_dump(mode="json") for entity in entities}
+
+
+def _canonical_requirement_map(
+    requirements: list[SubjectRequirement],
+) -> dict[str, dict[str, Any]]:
+    """Return {requirement_id: canonical JSON dump} for byte-exact comparison."""
+    return {req.id: req.model_dump(mode="json") for req in requirements}
+
+
+def _check_institution_configuration_preserved(
+    baseline_state: ScheduleState,
+    candidate_state: ScheduleState,
+    operation: OperationType,
+    errors: list[str],
+) -> None:
+    """Verify a scheduling proposal leaves the institution's configuration untouched.
+
+    `institution_profile_preserved` - a proposal may place activities; it may never
+    change the institution's working week, operating window, break windows, timezone,
+    type, or name. Allowing that would let a proposal quietly delete the constraint it
+    was about to violate.
+
+    `subject_requirements_preserved` - the weekly teaching requirements are academic
+    policy, not a scheduling decision, so a proposal may not add, remove, or edit one.
+    """
+    baseline_profile = baseline_state.profile.model_dump(mode="json")
+    candidate_profile = candidate_state.profile.model_dump(mode="json")
+    if baseline_profile != candidate_profile:
+        changed = sorted(
+            key
+            for key in set(baseline_profile) | set(candidate_profile)
+            if baseline_profile.get(key) != candidate_profile.get(key)
+        )
+        errors.append(
+            f"{operation.value} modified the institution profile field(s) {changed}; a "
+            "scheduling proposal may never change the institution's own configuration."
+        )
+
+    base_reqs = _canonical_requirement_map(baseline_state.subject_requirements)
+    cand_reqs = _canonical_requirement_map(candidate_state.subject_requirements)
+    removed = sorted(set(base_reqs) - set(cand_reqs))
+    if removed:
+        errors.append(
+            f"{operation.value} removed subject requirement(s) {removed}; a scheduling "
+            "proposal may never delete academic teaching requirements."
+        )
+    added = sorted(set(cand_reqs) - set(base_reqs))
+    if added:
+        errors.append(
+            f"{operation.value} introduced subject requirement(s) {added}; a scheduling "
+            "proposal may never create academic teaching requirements."
+        )
+    modified = sorted(
+        req_id
+        for req_id in (set(base_reqs) & set(cand_reqs))
+        if base_reqs[req_id] != cand_reqs[req_id]
+    )
+    if modified:
+        errors.append(
+            f"{operation.value} modified subject requirement(s) {modified}; a scheduling "
+            "proposal may never edit academic teaching requirements."
+        )
+
+
+def _check_subject_requirement_references(
+    state: ScheduleState, errors: list[str]
+) -> None:
+    """Verify every subject requirement and activity link resolves inside this state.
+
+    `subject_requirement_references_valid` - a requirement must point at a real student
+    group and at real, explicitly authorized instructors, and an activity that claims to
+    come from a requirement must name one that exists and must agree with it about the
+    student group. Nothing here is inferred: an unresolvable reference is an error, never
+    a guess.
+    """
+    person_ids = {person.id for person in state.people}
+    group_ids = {group.id for group in state.groups}
+    requirements_by_id = {req.id: req for req in state.subject_requirements}
+
+    for req in state.subject_requirements:
+        if req.group_id not in group_ids:
+            errors.append(
+                f"Subject requirement '{req.id}' ({req.subject}) references unknown student "
+                f"group '{req.group_id}'."
+            )
+        missing = sorted(
+            pid
+            for pid in (*req.instructor_ids, *req.co_instructor_ids)
+            if pid not in person_ids
+        )
+        if missing:
+            errors.append(
+                f"Subject requirement '{req.id}' ({req.subject}) references unknown "
+                f"instructor(s) {missing}."
+            )
+
+    for activity in state.activities:
+        if activity.subject_requirement_id is None:
+            continue
+        req = requirements_by_id.get(activity.subject_requirement_id)
+        if req is None:
+            errors.append(
+                f"Activity '{activity.id}' claims subject requirement "
+                f"'{activity.subject_requirement_id}', which does not exist."
+            )
+            continue
+        if req.group_id != activity.group_id:
+            errors.append(
+                f"Activity '{activity.id}' is assigned to student group "
+                f"'{activity.group_id}' but its subject requirement '{req.id}' is for "
+                f"group '{req.group_id}'."
+            )
 
 
 def _check_catalog_integrity(
@@ -230,16 +348,24 @@ def _check_catalog_integrity(
 
 
 def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]) -> None:
-    """Validate Asia/Karachi institutional timezone and aware state timestamp."""
-    if state.timezone != DEFAULT_INSTITUTION_TIMEZONE:
+    """Validate the state's timezone against the institution's own declared timezone.
+
+    `institution_timezone_matches_profile` - the stored schedule timezone must equal the
+    institution profile's timezone, so a configuration change can never leave the active
+    schedule silently interpreted in a different zone. For the shipped Pakistani profile
+    that required value is Asia/Karachi, which is what
+    `institution_timezone_asia_karachi` has always meant.
+    """
+    expected_timezone = state.profile.timezone
+    if state.timezone != expected_timezone:
         errors.append(
-            f"Institution timezone must be '{DEFAULT_INSTITUTION_TIMEZONE}', "
-            f"got '{state.timezone}'."
+            f"Institution timezone must be '{expected_timezone}' (the institution "
+            f"profile's configured timezone), got '{state.timezone}'."
         )
         return
 
     try:
-        karachi_tz = ZoneInfo(state.timezone)
+        institution_tz = ZoneInfo(state.timezone)
     except ZoneInfoNotFoundError:
         errors.append(f"Unable to load ZoneInfo('{state.timezone}').")
         return
@@ -248,12 +374,15 @@ def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]
         errors.append("ScheduleState.updated_at must be timezone-aware.")
         return
 
-    converted = state.updated_at.astimezone(karachi_tz)
+    converted = state.updated_at.astimezone(institution_tz)
     if converted.tzinfo is None:
-        errors.append("Failed to convert ScheduleState.updated_at to Asia/Karachi.")
+        errors.append(
+            f"Failed to convert ScheduleState.updated_at to {expected_timezone}."
+        )
     elif state.updated_at.utcoffset() != converted.utcoffset():
         warnings.append(
-            "ScheduleState.updated_at was stored in a non-PKT offset and converted to Asia/Karachi."
+            "ScheduleState.updated_at was stored in a different UTC offset and converted "
+            f"to {expected_timezone}."
         )
 
 
@@ -638,6 +767,13 @@ def validate_schedule(
         catalog_additions=catalog_additions,
         errors=errors,
     )
+    _check_institution_configuration_preserved(
+        baseline_state=baseline_state,
+        candidate_state=candidate_state,
+        operation=operation,
+        errors=errors,
+    )
+    _check_subject_requirement_references(candidate_state, errors)
 
     blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
         extra_unavailability
@@ -824,8 +960,39 @@ def validate_schedule(
                     f"section '{group.name}' (size {group.size}) for '{activity.id}'."
                 )
 
-        # Slot-by-slot availability, Jummah break, and overlap checks.
-        jummah_violation_reported = False
+        # Institution working week, daily operating window, and declared break windows.
+        # These are re-derived here from the state's own profile with no reference to the
+        # solver, so a schedule that violates the institution's configuration is caught
+        # even if the solver were buggy or stubbed.
+        profile = candidate_state.profile
+        if not profile.is_working_day(assignment.day):
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) is scheduled on "
+                f"{assignment.day.value}, which is not a working day for "
+                f"'{profile.name}' (working week: "
+                f"{'/'.join(d.value for d in profile.working_days)})."
+            )
+        if (
+            assignment.start_slot < profile.day_start_slot
+            or assignment.end_slot > profile.day_end_slot
+        ):
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) falls outside the daily "
+                f"operating window of '{profile.name}': slots "
+                f"[{assignment.start_slot}, {assignment.end_slot}) are not inside "
+                f"[{profile.day_start_slot}, {profile.day_end_slot})."
+            )
+        blocking_break = profile.blocking_break(
+            assignment.day, assignment.start_slot, assignment.end_slot
+        )
+        if blocking_break is not None:
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) overlaps the "
+                f"{blocking_break.name} ({blocking_break.day.value} "
+                f"{blocking_break.clock_label()}), where no activity may be scheduled."
+            )
+
+        # Slot-by-slot availability and overlap checks.
         person_avail_reported: set[str] = set()
         person_overlap_reported: set[str] = set()
         group_avail_violation_reported = False
@@ -833,14 +1000,6 @@ def validate_schedule(
         add_avail_reported: set[str] = set()
 
         for slot in range(assignment.start_slot, assignment.end_slot):
-            if assignment.day == JUMMA_BREAK_DAY and slot in JUMMA_BREAK_SLOTS:
-                if not jummah_violation_reported:
-                    errors.append(
-                        f"Activity '{activity.id}' ({activity.title}) overlaps the Friday "
-                        "13:00-14:30 Jummah prayer break (slots 10, 11, 12)."
-                    )
-                    jummah_violation_reported = True
-
             day_slot = (assignment.day, slot)
 
             # person_availability_respected / visiting_faculty_availability_respected /
