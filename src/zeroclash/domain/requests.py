@@ -344,6 +344,7 @@ class WorkspaceInstructorRequest(_DraftAvailabilityMixin):
     client_ref: str = Field(min_length=1)
     name: str = Field(min_length=1)
     role: str = Field(default="faculty", min_length=1)
+    max_weekly_slots: int | None = Field(default=None, gt=0)
 
     @field_validator("client_ref", "name", "role")
     @classmethod
@@ -431,6 +432,7 @@ class WorkspaceSubjectRequest(BaseModel):
     additional_resource_types: list[ResourceType] = Field(default_factory=list)
     preferred_days: list[DayOfWeek] = Field(default_factory=list)
     preferred_start_slots: list[int] = Field(default_factory=list)
+    allow_automatic_substitution: bool = False
 
     @field_validator("client_ref", "subject", "group_ref")
     @classmethod

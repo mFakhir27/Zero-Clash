@@ -44,6 +44,14 @@ To build a new institution without a Gemini key:
 With `GEMINI_API_KEY` set, the AI box in the builder can do the same from written instructions.
 The agent can replace an existing institution only when you tick the authorization box.
 
+**Teacher substitution.** In autonomous mode the agent changes a teacher without asking only
+when the subject permits automatic substitution (off by default), the replacement is on that
+subject's approved list and is free, and a recorded weekly limit covers the new load.
+Otherwise the change stays pending for an administrator. Human Approval mode always waits.
+Grant permission in **Faculty & Resources**; the agent cannot grant it to itself. A recorded
+weekly limit also applies to timetable generation. Weekly limits are entered when a
+workspace is built.
+
 **Backups.** Replacing an institution (or loading the demo over it) first writes
 `schedule_store.backup-<timestamp>.json` beside the data file. To restore, stop the app and
 copy that file over `data/schedule_store.json`.

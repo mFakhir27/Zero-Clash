@@ -310,3 +310,25 @@ def test_ui_created_workspace_loads_back_into_draft_and_entries_can_be_removed(
     at.button(key="btn_remove_subjects").click().run()
     assert not at.exception, at.exception
     assert _refs(at, "subjects") == []
+
+
+def test_ui_substitution_controls_are_connected(tmp_path: Path) -> None:
+    at, repo = _app(tmp_path)
+    _build_workspace_through_ui(at, "college")
+    at.text_input(key="zc_ins_name").set_value("Ms. Limited Hours")
+    at.checkbox(key="zc_ins_av_std").check()
+    at.number_input(key="zc_ins_max_hours").set_value(6.0)
+    _submit(at, "Add Instructor")
+    at.checkbox(key="zc_confirm_replace_workspace").check().run()
+    at.button(key="btn_create_workspace").click().run()
+    state = repo.get_active_schedule()
+    assert next(p for p in state.people if p.name == "Ms. Limited Hours").max_weekly_slots == 12
+    [requirement] = state.subject_requirements
+    assert requirement.allow_automatic_substitution is False
+
+    key = f"zc_auto_sub_{state.revision_number}"
+    at.multiselect(key=key).set_value([requirement.id])
+    _submit(at, "Save Substitution Permissions")
+    updated = repo.get_active_schedule()
+    assert updated.subject_requirements[0].allow_automatic_substitution is True
+    assert updated.revision_number == state.revision_number + 1

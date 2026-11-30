@@ -647,6 +647,7 @@ class AgentToolExecutor:
             proposal_id=payload.get("proposal_id"),
             proposal_status=payload.get("proposal_status"),
             committed=bool(payload.get("committed", False)),
+            teacher_changes=list(payload.get("teacher_changes") or []),
             committed_revision=payload.get("committed_revision"),
             requires_human_approval=bool(payload.get("requires_human_approval", False)),
             idempotent_replay=idempotent_replay,
@@ -963,7 +964,22 @@ class AgentToolExecutor:
             self._created_proposal_in_turn = proposal_obj
             created_proposal_out = proposal_obj
 
+            teacher_changes = self.scheduler_service.describe_teacher_changes(
+                baseline_before, proposal_obj
+            )
+            substitution_blockers = sorted(
+                {reason for change in teacher_changes for reason in change.approval_reasons}
+            )
+
+            def trace_teacher_changes(decision: str) -> None:
+                if teacher_changes:
+                    raw_result["teacher_changes"] = [
+                        {**change.model_dump(mode="json"), "decision": decision}
+                        for change in teacher_changes
+                    ]
+
             if self._execution_mode == "approval":
+                trace_teacher_changes("approval_required")
                 self._pending_approval_proposal_in_turn = proposal_obj
                 self._mutation_count_in_turn += 1
                 raw_result["requires_human_approval"] = True
@@ -989,6 +1005,7 @@ class AgentToolExecutor:
                 validated_args,
             )
             if displaced_ids and not self._allow_move_others_authorized:
+                trace_teacher_changes("approval_required")
                 self._pending_approval_proposal_in_turn = proposal_obj
                 self._mutation_count_in_turn += 1
                 raw_result["committed"] = False
@@ -999,6 +1016,34 @@ class AgentToolExecutor:
                     f"{proposal_obj.summary} Proposal '{proposal_obj.proposal_id}' was kept as "
                     "PENDING for explicit human approval because it moves unrelated/unaffected "
                     f"activity(s) {displaced_ids} without autonomous movement authorization."
+                )
+                json_payload = sanitize_for_trace(raw_result)
+                self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
+                self._record_executed_call_payload(call_id, json_payload)
+                return ToolInvocationOutcome(
+                    payload=json_payload,
+                    record=self._build_record(
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        arguments_summary=sanitize_for_trace(validated_args),
+                        started=started,
+                        payload=json_payload,
+                    ),
+                    created_proposal=created_proposal_out,
+                )
+
+            if substitution_blockers:
+                trace_teacher_changes("approval_required")
+                self._pending_approval_proposal_in_turn = proposal_obj
+                self._mutation_count_in_turn += 1
+                raw_result["ok"] = True
+                raw_result["requires_human_approval"] = True
+                raw_result["authorization_required"] = "substitution_authorization"
+                raw_result["approval_reasons"] = substitution_blockers
+                raw_result["explanation"] = (
+                    f"{proposal_obj.summary} Proposal '{proposal_obj.proposal_id}' is "
+                    "PENDING and NOT committed because this teacher change needs "
+                    f"administrator approval: {' '.join(substitution_blockers)}"
                 )
                 json_payload = sanitize_for_trace(raw_result)
                 self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
@@ -1033,6 +1078,7 @@ class AgentToolExecutor:
                 raw_result["requires_human_approval"] = False
                 raw_result["proposal_status"] = committed_prop.status.value
                 raw_result["committed_revision"] = committed_state.revision_number
+                trace_teacher_changes("auto_committed")
                 json_payload = sanitize_for_trace(raw_result)
                 self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
                 self._record_executed_call_payload(call_id, json_payload)
@@ -1063,6 +1109,7 @@ class AgentToolExecutor:
                 raw_result["error_type"] = type(exc).__name__
                 raw_result["error"] = err_msg
                 raw_result["commit_error"] = err_msg
+                trace_teacher_changes("commit_failed")
                 json_payload = sanitize_for_trace(raw_result)
                 self._record_executed_call_payload(call_id, json_payload)
                 return ToolInvocationOutcome(
@@ -1200,6 +1247,7 @@ class AgentToolExecutor:
                     "id": p.id,
                     "name": p.name,
                     "role": p.role,
+                    "max_weekly_slots": p.max_weekly_slots,
                     "preferred_days": [d.value for d in p.preferred_days],
                     "availability": _format_windows(p.availability),
                 }
@@ -1410,6 +1458,7 @@ class AgentToolExecutor:
                         for pid in req.instructor_ids
                     ],
                     "co_instructor_ids": list(req.co_instructor_ids),
+                    "allow_automatic_substitution": req.allow_automatic_substitution,
                     "sessions_per_week": req.sessions_per_week,
                     "duration_slots": req.duration_slots,
                     "duration_minutes": req.duration_slots * 30,
@@ -1474,6 +1523,17 @@ class AgentToolExecutor:
                 ),
             }
 
+        # Permission to substitute automatically is an administrator grant made in the
+        # application; a model-supplied flag is dropped.
+        requested_grants = [s.subject for s in request.subjects if s.allow_automatic_substitution]
+        request = request.model_copy(
+            update={
+                "subjects": [
+                    subject.model_copy(update={"allow_automatic_substitution": False})
+                    for subject in request.subjects
+                ]
+            }
+        )
         result = self.scheduler_service.create_institution_workspace(
             request, actor="autonomous_agent"
         )
@@ -1495,6 +1555,15 @@ class AgentToolExecutor:
             "total_weekly_slots_required": result.total_weekly_slots_required,
             "schedulable_slots_per_week": result.schedulable_slots_per_week,
             "warnings": list(result.warnings),
+            "automatic_substitution_note": (
+                "No subject permits automatic substitution. An administrator can grant it "
+                "in Faculty & Resources."
+                + (
+                    f" It was NOT granted for the requested subject(s) {sorted(set(requested_grants))}."
+                    if requested_grants
+                    else ""
+                )
+            ),
             "timetable_generated": False,
             "next_step": (
                 "No timetable placements exist yet. Call generate_full_timetable to "

@@ -472,6 +472,7 @@ def render_copilot_section() -> None:
                 "committed_revisions": last_turn.committed_revisions,
                 "committed_proposal_ids": last_turn.committed_proposal_ids,
                 "pending_proposal_ids": last_turn.trace.pending_proposal_ids,
+                "teacher_changes": last_turn.trace.teacher_changes,
                 "partial_completion": last_turn.partial_completion,
                 "api_request_count": last_turn.trace.api_request_count,
                 "session_calls_used": last_turn.trace.session_calls_used,

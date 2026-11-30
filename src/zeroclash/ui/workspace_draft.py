@@ -182,13 +182,24 @@ def add_group(
 
 
 def add_instructor(
-    draft: dict[str, Any], *, name: str, role: str, availability: dict[str, Any]
+    draft: dict[str, Any],
+    *,
+    name: str,
+    role: str,
+    availability: dict[str, Any],
+    max_weekly_slots: int | None = None,
 ) -> str:
     """Append one instructor to the draft and return its reference."""
     final_name = _require_unique_name(draft["instructors"], name, "instructor")
     ref = _new_ref(draft, "t")
     draft["instructors"].append(
-        {"ref": ref, "name": final_name, "role": role.strip() or "faculty", **availability}
+        {
+            "ref": ref,
+            "name": final_name,
+            "role": role.strip() or "faculty",
+            "max_weekly_slots": max_weekly_slots,
+            **availability,
+        }
     )
     return ref
 
@@ -229,6 +240,7 @@ def add_subject(
     duration_slots: int,
     required_resource_type: str,
     additional_resource_types: list[str] | None = None,
+    allow_automatic_substitution: bool = False,
 ) -> list[str]:
     """Add one weekly subject requirement to each selected section."""
     cleaned = subject.strip()
@@ -267,6 +279,7 @@ def add_subject(
                 "duration_slots": int(duration_slots),
                 "required_resource_type": ResourceType(required_resource_type).value,
                 "additional_resource_types": list(additional_resource_types or []),
+                "allow_automatic_substitution": bool(allow_automatic_substitution),
             }
         )
     return created
@@ -321,6 +334,7 @@ def build_workspace_request(
                 client_ref=item["ref"],
                 name=item["name"],
                 role=item["role"],
+                max_weekly_slots=item.get("max_weekly_slots"),
                 availability=item["availability"],
                 use_institution_default_availability=item["use_default"],
             )
@@ -362,6 +376,7 @@ def build_workspace_request(
                 duration_slots=item["duration_slots"],
                 required_resource_type=item["required_resource_type"],
                 additional_resource_types=item["additional_resource_types"],
+                allow_automatic_substitution=item.get("allow_automatic_substitution", False),
             )
             for item in draft["subjects"]
         ],
@@ -406,7 +421,13 @@ def draft_from_state(state: ScheduleState) -> dict[str, Any]:
         for g in state.groups
     ]
     draft["instructors"] = [
-        {"ref": p.id, "name": p.name, "role": p.role, **windows(p.availability)}
+        {
+            "ref": p.id,
+            "name": p.name,
+            "role": p.role,
+            "max_weekly_slots": p.max_weekly_slots,
+            **windows(p.availability),
+        }
         for p in state.people
     ]
     draft["resources"] = [
@@ -430,6 +451,7 @@ def draft_from_state(state: ScheduleState) -> dict[str, Any]:
             "duration_slots": s.duration_slots,
             "required_resource_type": s.required_resource_type.value,
             "additional_resource_types": [t.value for t in s.additional_resource_types],
+            "allow_automatic_substitution": s.allow_automatic_substitution,
         }
         for s in state.subject_requirements
     ]

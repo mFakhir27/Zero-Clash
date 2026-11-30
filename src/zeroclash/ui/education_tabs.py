@@ -344,6 +344,10 @@ def render_faculty_resources_tab(active_state: ScheduleState) -> None:
             name = st.text_input("Instructor Name", key="zc_ins_name")
             role = st.selectbox("Role", ["faculty", "visiting_faculty"], key="zc_ins_role")
             availability = _availability_inputs("zc_ins_av", "Instructor availability")
+            max_hours = st.number_input(
+                "Weekly teaching limit in hours (0 = not recorded)",
+                0.0, 60.0, 0.0, 0.5, key="zc_ins_max_hours",
+            )
             if st.form_submit_button("Add Instructor", type="primary"):
                 try:
                     wd.add_instructor(
@@ -351,6 +355,7 @@ def render_faculty_resources_tab(active_state: ScheduleState) -> None:
                         name=name,
                         role=role,
                         availability=wd.availability_fields(**availability),
+                        max_weekly_slots=int(max_hours * 2) or None,
                     )
                     _flash("success", "Instructor added to the draft.")
                     st.rerun()
@@ -403,8 +408,9 @@ def render_faculty_resources_tab(active_state: ScheduleState) -> None:
         group_names = {g["ref"]: g["name"] for g in draft["groups"]}
         teacher_names = {p["ref"]: p["name"] for p in draft["instructors"]}
         st.caption(
-            "Only the instructors you list may lead a subject or substitute for each other. "
-            "The first one selected leads the class by default."
+            "Only the instructors you list may lead or cover a subject. The first one "
+            "selected leads by default. A substitute is saved without approval only if you "
+            "permit it and the substitute has a recorded weekly limit."
         )
         with st.form("zc_subject_form"):
             subject = st.text_input("Subject", key="zc_sub_name")
@@ -431,6 +437,10 @@ def render_faculty_resources_tab(active_state: ScheduleState) -> None:
             with c3:
                 room_type = st.selectbox("Room Type", ROOM_TYPES, key="zc_sub_room")
             equipment = st.multiselect("Equipment", EQUIPMENT_TYPES, key="zc_sub_equip")
+            allow_auto = st.checkbox(
+                "Permit automatic substitution among the authorized instructors",
+                key="zc_sub_auto",
+            )
             if st.form_submit_button("Add Subject Requirement", type="primary"):
                 try:
                     wd.add_subject(
@@ -443,6 +453,7 @@ def render_faculty_resources_tab(active_state: ScheduleState) -> None:
                         duration_slots=int(duration),
                         required_resource_type=room_type,
                         additional_resource_types=equipment,
+                        allow_automatic_substitution=allow_auto,
                     )
                     _flash("success", "Subject requirement added to the draft.")
                     st.rerun()
@@ -464,6 +475,37 @@ def render_faculty_resources_tab(active_state: ScheduleState) -> None:
                 for s in draft["subjects"]
             ],
         )
+
+        _render_substitution_permissions(active_state)
+
+
+def _render_substitution_permissions(active_state: ScheduleState) -> None:
+    """Let the administrator grant or revoke automatic substitution on the live workspace."""
+    if not active_state.subject_requirements:
+        return
+    st.divider()
+    st.markdown("**Automatic substitution (active workspace)**")
+    groups = {g.id: g.name for g in active_state.groups}
+    labels = {
+        r.id: f"{r.subject} ({groups.get(r.group_id, r.group_id)})"
+        for r in active_state.subject_requirements
+    }
+    with st.form("zc_substitution_permission_form"):
+        permitted = st.multiselect(
+            "Subjects where an approved teacher may substitute without approval",
+            list(labels),
+            default=[
+                r.id for r in active_state.subject_requirements
+                if r.allow_automatic_substitution
+            ],
+            format_func=lambda r: labels.get(r, r),
+            key=f"zc_auto_sub_{active_state.revision_number}",
+        )
+        if st.form_submit_button("Save Substitution Permissions"):
+            service: SchedulerService = st.session_state["zc_service"]
+            service.set_automatic_substitution(permitted, actor="human")
+            _flash("success", "Substitution permissions saved as a new revision.")
+            st.rerun()
 
 
 # ------------------------------------------------------------------ 4. builder

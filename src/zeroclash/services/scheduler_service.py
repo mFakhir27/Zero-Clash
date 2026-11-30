@@ -47,6 +47,7 @@ from zeroclash.domain.models import (
     is_primary_resource_compatible,
     resolve_updated_preferences,
     verify_sha256_fingerprint,
+    weekly_teaching_load,
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
@@ -75,6 +76,27 @@ _ROOM_RESOURCE_TYPES: frozenset[ResourceType] = frozenset(
         ResourceType.SEMINAR_ROOM,
     }
 )
+
+
+class TeacherChange(BaseModel):
+    """One teacher change in a proposal, and why it may or may not be automatic."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str
+    activity_id: str
+    activity_title: str
+    from_person_id: str | None = None
+    from_person_name: str | None = None
+    to_person_id: str | None = None
+    to_person_name: str | None = None
+    affected_activity_ids: list[str] = Field(default_factory=list)
+    approval_reasons: list[str] = Field(default_factory=list)
+
+    @property
+    def automatic_allowed(self) -> bool:
+        """Return True only when nothing requires an administrator."""
+        return not self.approval_reasons
 
 
 class RecoveryPlan(BaseModel):
@@ -126,6 +148,8 @@ class WorkspaceSetupResult(BaseModel):
     schedulable_slots_per_week: int
     warnings: list[str] = Field(default_factory=list)
     summary: str
+
+AUTONOMOUS_ACTOR = "autonomous_agent"
 
 _APPROVABLE_SOLVER_STATUSES = frozenset(
     {SolverOutcomeStatus.OPTIMAL.value, SolverOutcomeStatus.FEASIBLE.value}
@@ -699,6 +723,7 @@ class SchedulerService:
                     id=person_id,
                     name=draft.name,
                     role=draft.role,
+                    max_weekly_slots=draft.max_weekly_slots,
                     availability=self._resolve_draft_availability(
                         kind="instructor",
                         client_ref=draft.client_ref,
@@ -787,6 +812,7 @@ class SchedulerService:
                     additional_resource_types=list(draft.additional_resource_types),
                     preferred_days=list(draft.preferred_days),
                     preferred_start_slots=list(draft.preferred_start_slots),
+                    allow_automatic_substitution=draft.allow_automatic_substitution,
                 )
             )
 
@@ -1399,6 +1425,7 @@ class SchedulerService:
         *,
         unavailable_person_ids: set[str],
         blocked_person_slots: dict[str, set[tuple[DayOfWeek, int]]],
+        planned_extra_load: dict[str, int] | None = None,
     ) -> list[str]:
         """Return instructors explicitly authorized to lead `activity` and free to do it.
 
@@ -1447,6 +1474,7 @@ class SchedulerService:
             for instructor_id in activity_instructor_ids(other):
                 busy.setdefault(instructor_id, set()).update(other_slots)
 
+        load = weekly_teaching_load(state.activities)
         eligible: list[str] = []
         for candidate_id in requirement.instructor_ids:
             if candidate_id == activity.person_id:
@@ -1465,8 +1493,19 @@ class SchedulerService:
                 continue
             if occupied_slots & busy.get(candidate_id, set()):
                 continue
+            projected = (
+                load.get(candidate_id, 0)
+                + (planned_extra_load or {}).get(candidate_id, 0)
+                + activity.duration_slots
+            )
+            if person.max_weekly_slots is not None and projected > person.max_weekly_slots:
+                continue
             eligible.append(candidate_id)
-        return eligible
+        # Prefer replacements whose workload can actually be confirmed; otherwise keep
+        # the administrator's listed order.
+        return sorted(
+            eligible, key=lambda pid: people_by_id[pid].max_weekly_slots is None
+        )
 
     def _propose_substitution_recovery(
         self,
@@ -1490,6 +1529,7 @@ class SchedulerService:
         }
 
         substitutions: list[InstructorSubstitution] = []
+        planned_extra_load: dict[str, int] = {}
         activities_by_id = {a.id: a for a in active_state.activities}
         assignments_by_id = {a.activity_id: a for a in active_state.assignments}
         for activity_id in sorted(resolved_affected):
@@ -1508,13 +1548,17 @@ class SchedulerService:
                 activity,
                 unavailable_person_ids=unavailable_person_ids,
                 blocked_person_slots=blocked_people,
+                planned_extra_load=planned_extra_load,
             )
             if not eligible:
                 return None, (
-                    "no authorized, simultaneously free replacement instructor exists "
-                    f"for '{activity.title}'."
+                    "no authorized, simultaneously free replacement instructor within "
+                    f"their weekly workload limit exists for '{activity.title}'."
                 )
             assert activity.subject_requirement_id is not None
+            planned_extra_load[eligible[0]] = (
+                planned_extra_load.get(eligible[0], 0) + activity.duration_slots
+            )
             substitutions.append(
                 InstructorSubstitution(
                     activity_id=activity.id,
@@ -2067,6 +2111,128 @@ class SchedulerService:
         )
         return self.repository.save_proposal(proposal)
 
+    def describe_teacher_changes(
+        self,
+        baseline_state: ScheduleState,
+        proposal: ScheduleProposal,
+    ) -> list[TeacherChange]:
+        """List every teacher change to an EXISTING class and whether it may be automatic.
+
+        A change may be committed without a human only when all of these hold: the class
+        has a subject requirement that explicitly permits automatic substitution, the
+        replacement is on that subject's approved list, and the replacement has a
+        recorded weekly limit that the new load stays within. Availability and clashes
+        are enforced separately by the independent validator. Anything missing or
+        unclear yields a reason, and any reason means an administrator must approve.
+        """
+        baseline = {a.id: a for a in baseline_state.activities}
+        requirements = {r.id: r for r in baseline_state.subject_requirements}
+        people = {p.id: p for p in baseline_state.people} | {
+            p.id: p for p in proposal.proposed_state.people
+        }
+        load = weekly_teaching_load(proposal.proposed_state.activities)
+        disruption = (
+            proposal.repair_context.reason if proposal.repair_context else proposal.summary
+        )
+
+        def name_of(person_id: str | None) -> str | None:
+            if person_id is None:
+                return None
+            return people[person_id].name if person_id in people else person_id
+
+        changed: list[tuple[Activity, Activity]] = [
+            (baseline[a.id], a)
+            for a in proposal.proposed_state.activities
+            if a.id in baseline
+            and set(activity_instructor_ids(a))
+            != set(activity_instructor_ids(baseline[a.id]))
+        ]
+        affected = sorted(
+            set(proposal.affected_activity_ids) | {after.id for _, after in changed}
+        )
+
+        changes: list[TeacherChange] = []
+        for before, after in changed:
+            old_ids = set(activity_instructor_ids(before))
+            new_ids = set(activity_instructor_ids(after))
+            added = sorted(new_ids - old_ids)
+            removed = sorted(old_ids - new_ids)
+            replacement = added[0] if added else None
+            reasons: list[str] = []
+
+            requirement = requirements.get(before.subject_requirement_id or "")
+            is_lead_swap = (
+                len(added) == 1
+                and removed == [before.person_id]
+                and after.person_id == replacement
+            )
+            if not is_lead_swap:
+                reasons.append(
+                    "Only a one-for-one lead substitution can be automatic; this changes "
+                    "the teaching team in another way."
+                )
+            if requirement is None:
+                reasons.append(
+                    "This class has no subject requirement, so no substitution "
+                    "authorization is recorded."
+                )
+            else:
+                if not requirement.allow_automatic_substitution:
+                    reasons.append(
+                        f"'{requirement.subject}' does not grant automatic substitution."
+                    )
+                if replacement is not None and replacement not in requirement.instructor_ids:
+                    reasons.append(
+                        f"{name_of(replacement)} is not an approved teacher of "
+                        f"'{requirement.subject}'."
+                    )
+            if replacement is not None:
+                person = people.get(replacement)
+                if person is None or not person.availability:
+                    reasons.append(f"No confirmed availability for {name_of(replacement)}.")
+                if person is None or person.max_weekly_slots is None:
+                    reasons.append(
+                        f"No weekly workload limit is recorded for {name_of(replacement)}, "
+                        "so workload cannot be confirmed."
+                    )
+                elif load.get(replacement, 0) > person.max_weekly_slots:
+                    reasons.append(
+                        f"This would exceed the weekly workload limit of {person.name}."
+                    )
+
+            from_id = removed[0] if removed else None
+            changes.append(
+                TeacherChange(
+                    reason=disruption,
+                    activity_id=after.id,
+                    activity_title=after.title,
+                    from_person_id=from_id,
+                    from_person_name=name_of(from_id),
+                    to_person_id=replacement,
+                    to_person_name=name_of(replacement),
+                    affected_activity_ids=affected,
+                    approval_reasons=reasons,
+                )
+            )
+        return changes
+
+    def set_automatic_substitution(
+        self, permitted_requirement_ids: list[str], actor: str = "human"
+    ) -> ScheduleState:
+        """Grant or revoke automatic substitution. This is an administrator action only."""
+        if actor == AUTONOMOUS_ACTOR:
+            raise ScheduleValidationError(
+                ["The agent cannot grant itself automatic substitution permission."]
+            )
+        state = self.repository.get_active_schedule()
+        known = {r.id for r in state.subject_requirements}
+        unknown = sorted(set(permitted_requirement_ids) - known)
+        if unknown:
+            raise EntityNotFoundError("subject requirement", unknown[0])
+        return self.repository.set_automatic_substitution(
+            set(permitted_requirement_ids), actor=actor
+        )
+
     def approve_proposal(
         self,
         proposal_id: str,
@@ -2110,6 +2276,19 @@ class SchedulerService:
             return self.repository.commit_proposal(proposal_id, actor=actor)
 
         self._verify_stored_proposal_before_commit(proposal, active_state)
+
+        # Defense in depth: whatever called us, an autonomous commit may not change a
+        # teacher without recorded authorization. The proposal stays PENDING.
+        if actor == AUTONOMOUS_ACTOR:
+            blocked = [
+                reason
+                for change in self.describe_teacher_changes(active_state, proposal)
+                for reason in change.approval_reasons
+            ]
+            if blocked:
+                raise ScheduleValidationError(
+                    ["Administrator approval is required for this teacher change.", *blocked]
+                )
 
         return self.repository.commit_proposal(proposal_id, actor=actor)
 

@@ -771,6 +771,8 @@ class ZeroClashAgentRuntime:
                 if outcome.record.idempotent_replay:
                     trace.idempotent_replay_count += 1
                 trace.tool_calls.append(outcome.record)
+                if not outcome.record.idempotent_replay:
+                    trace.teacher_changes.extend(outcome.record.teacher_changes)
 
                 if outcome.record.solver_status is not None:
                     trace.solver_statuses.append(outcome.record.solver_status)

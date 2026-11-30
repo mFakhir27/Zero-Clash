@@ -34,6 +34,7 @@ from zeroclash.domain.models import (
     activity_instructor_ids,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
+    workload_violations,
 )
 from zeroclash.domain.requests import RepairScheduleRequest
 from zeroclash.solver.status import (
@@ -854,6 +855,19 @@ def solve_schedule(
                 raise EntityNotFoundError("person", instructor_id)
         if activity.group_id not in groups_by_id:
             raise EntityNotFoundError("group", activity.group_id)
+
+    # Instructor assignments are fixed inputs to this model, so a recorded weekly limit
+    # is decided by arithmetic: no placement of these classes could satisfy it.
+    overloaded = workload_violations(state.people, state.activities)
+    if overloaded:
+        return SolverResult(
+            status=SolverOutcomeStatus.INFEASIBLE,
+            assignments=[],
+            affected_activity_ids=sorted(affected_ids),
+            moved_activity_ids=[],
+            solve_time_ms=(time.perf_counter() - wall_start) * 1000.0,
+            message=" ".join(overloaded),
+        )
 
     blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
         extra_unavailability

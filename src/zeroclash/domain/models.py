@@ -526,6 +526,10 @@ class Person(BaseModel):
     availability: list[TimeWindow] = Field(default_factory=list)
     preferred_days: list[DayOfWeek] = Field(default_factory=list)
     preferred_windows: list[TimeWindow] = Field(default_factory=list)
+    # Weekly teaching limit in half-hour slots. None means "not recorded", never
+    # "unlimited": a recorded limit is a hard constraint, and a missing one means
+    # workload cannot be confirmed for an automatic substitution.
+    max_weekly_slots: int | None = Field(default=None, gt=0)
 
 
 class Group(BaseModel):
@@ -593,6 +597,10 @@ class SubjectRequirement(BaseModel):
 
     `co_instructor_ids` are people who attend EVERY session alongside the lead
     (genuine co-teaching), and are disjoint from the eligible-lead pool.
+
+    Being in `instructor_ids` makes someone ELIGIBLE; it does not by itself let ZeroClash
+    swap them in without asking. `allow_automatic_substitution` is the institution's
+    explicit grant for that, and it defaults to False so silence never grants it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -609,6 +617,7 @@ class SubjectRequirement(BaseModel):
     preferred_days: list[DayOfWeek] = Field(default_factory=list)
     preferred_start_slots: list[int] = Field(default_factory=list)
     preferred_resource_ids: list[str] = Field(default_factory=list)
+    allow_automatic_substitution: bool = False
 
     @field_validator("id", "subject", "group_id")
     @classmethod
@@ -1204,6 +1213,29 @@ def compute_generation_context_fingerprint(context: GenerationProposalContext) -
 def compute_catalog_additions_fingerprint(additions: CatalogAdditions) -> str:
     """Return a deterministic SHA-256 hex fingerprint of a serialized CatalogAdditions."""
     return _compute_canonical_model_hash(additions)
+
+
+def weekly_teaching_load(activities: Sequence[Activity]) -> dict[str, int]:
+    """Return each instructor's total weekly teaching slots, co-teaching included."""
+    load: dict[str, int] = {}
+    for activity in activities:
+        for instructor_id in activity_instructor_ids(activity):
+            load[instructor_id] = load.get(instructor_id, 0) + activity.duration_slots
+    return load
+
+
+def workload_violations(
+    people: Sequence[Person], activities: Sequence[Activity]
+) -> list[str]:
+    """Describe every instructor whose recorded weekly limit would be exceeded."""
+    load = weekly_teaching_load(activities)
+    return [
+        f"Instructor '{person.name}' would teach {load[person.id]} slot(s) per week, "
+        f"above their recorded weekly limit of {person.max_weekly_slots}."
+        for person in people
+        if person.max_weekly_slots is not None
+        and load.get(person.id, 0) > person.max_weekly_slots
+    ]
 
 
 def compute_institution_profile_fingerprint(profile: InstitutionProfile) -> str:

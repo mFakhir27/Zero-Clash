@@ -37,12 +37,14 @@ from zeroclash.repository.base import ScheduleRepository
 #   v2 - adds Activity.co_person_ids and ScheduleProposal.catalog_additions
 #   v3 - adds ScheduleState.profile (InstitutionProfile), ScheduleState.subject_requirements,
 #        Group academic metadata, and Activity.subject_requirement_id
-CURRENT_SCHEMA_VERSION = 3
+#   v4 - adds SubjectRequirement.allow_automatic_substitution and Person.max_weekly_slots
+CURRENT_SCHEMA_VERSION = 4
 LEGACY_SCHEMA_VERSION = 1
 
 SCHEMA_VERSION_DESCRIPTIONS: dict[int, str] = {
     2: "co-instructor support",
     3: "institution profile and subject requirements",
+    4: "substitution permission and weekly workload limits",
 }
 
 
@@ -319,6 +321,65 @@ class LocalJsonRepository(ScheduleRepository):
             )
             self._write_store_atomic(doc)
             return new_state, backup_path
+
+    def set_automatic_substitution(
+        self,
+        permitted_requirement_ids: set[str],
+        actor: str = "human",
+    ) -> ScheduleState:
+        """Record which subjects permit automatic substitution, as a new audited revision.
+
+        Only the permission flags change. Pending proposals become STALE because they
+        were prepared under the previous permissions.
+        """
+        with self._lock:
+            document = self._read_store()
+            active = document.active_schedule
+            now = datetime.now(timezone.utc)
+            requirements = [
+                requirement.model_copy(
+                    update={
+                        "allow_automatic_substitution": requirement.id
+                        in permitted_requirement_ids
+                    }
+                )
+                for requirement in active.subject_requirements
+            ]
+            next_state = active.model_copy(
+                deep=True,
+                update={
+                    "revision_number": active.revision_number + 1,
+                    "subject_requirements": requirements,
+                    "updated_at": now,
+                },
+            )
+            for proposal_id, proposal in list(document.proposals.items()):
+                if proposal.status == ProposalStatus.PENDING:
+                    document.proposals[proposal_id] = proposal.model_copy(
+                        update={"status": ProposalStatus.STALE, "resolved_at": now}
+                    )
+            permitted = sorted(
+                f"{r.subject} ({r.id})"
+                for r in requirements
+                if r.allow_automatic_substitution
+            )
+            document.active_schedule = next_state
+            document.history.append(
+                ChangeHistoryEntry(
+                    revision_number=next_state.revision_number,
+                    timestamp=now,
+                    operation="WORKSPACE",
+                    actor=actor,
+                    summary=(
+                        "Automatic substitution permission now granted for: "
+                        + (", ".join(permitted) if permitted else "no subjects")
+                        + "."
+                    ),
+                    moved_activity_ids=[],
+                )
+            )
+            self._write_store_atomic(document)
+            return next_state
 
     def reset_to_seed(
         self,

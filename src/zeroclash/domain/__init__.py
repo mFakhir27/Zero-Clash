@@ -60,6 +60,8 @@ from zeroclash.domain.models import (
     resolve_updated_preferences,
     slot_to_clock,
     verify_sha256_fingerprint,
+    weekly_teaching_load,
+    workload_violations,
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
@@ -136,4 +138,6 @@ __all__ = [
     "resolve_updated_preferences",
     "slot_to_clock",
     "verify_sha256_fingerprint",
+    "weekly_teaching_load",
+    "workload_violations",
 ]

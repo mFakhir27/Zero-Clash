@@ -34,6 +34,7 @@ from zeroclash.domain.models import (
     is_additional_resource_compatible,
     is_primary_resource_compatible,
     resolve_updated_preferences,
+    workload_violations,
 )
 from zeroclash.domain.requests import (
     RepairScheduleRequest,
@@ -47,6 +48,7 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "end_of_day_bound_le_20",
     "assignment_duration_matches_activity",
     "no_person_overlap",
+    "instructor_weekly_workload_respected",
     "co_instructors_distinct_and_resolvable",
     "co_instructor_simultaneous_availability_respected",
     "no_group_overlap",
@@ -440,6 +442,8 @@ def analyze_timetable_feasibility(state: ScheduleState) -> list[str]:
                 f"Instructor '{label}' is assigned {demand} teaching slot(s) per week but "
                 f"is only available for {available} schedulable slot(s)."
             )
+
+    blockers.extend(workload_violations(state.people, state.activities))
 
     rooms_by_type: dict[ResourceType, list[Resource]] = {}
     for resource in state.resources:
@@ -1159,6 +1163,7 @@ def validate_schedule(
         errors=errors,
     )
     _check_subject_requirement_references(candidate_state, errors)
+    errors.extend(workload_violations(candidate_state.people, candidate_state.activities))
 
     blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
         extra_unavailability

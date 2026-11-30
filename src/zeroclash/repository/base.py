@@ -52,6 +52,14 @@ class ScheduleRepository(ABC):
         """
 
     @abstractmethod
+    def set_automatic_substitution(
+        self,
+        permitted_requirement_ids: set[str],
+        actor: str = "human",
+    ) -> ScheduleState:
+        """Record which subjects permit automatic substitution, as a new audited revision."""
+
+    @abstractmethod
     def reset_to_seed(
         self,
         seed_state: ScheduleState,
