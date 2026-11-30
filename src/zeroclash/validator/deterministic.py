@@ -78,6 +78,20 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
 )
 
 
+WORKSPACE_CHECKED_CONSTRAINTS: tuple[str, ...] = (
+    "institution_profile_internally_consistent",
+    "institution_timezone_matches_profile",
+    "workspace_has_no_assignments",
+    "entity_references_exist",
+    "subject_requirement_references_valid",
+    "every_section_has_at_least_one_class",
+    "every_activity_has_a_compatible_room",
+    "person_availability_within_operating_windows",
+    "group_availability_within_operating_windows",
+    "weekly_slot_demand_is_satisfiable",
+)
+
+
 class ValidationResult(BaseModel):
     """Structured outcome returned by the independent deterministic validator."""
 
@@ -345,6 +359,222 @@ def _check_catalog_integrity(
             f"New student group record(s) {orphan_groups} are not referenced by any newly added "
             "activity, which would leave orphan catalog entries."
         )
+
+
+def _schedulable_slots_per_week(profile: InstitutionProfile) -> int:
+    """Return how many slots the institution's week actually offers for teaching."""
+    return sum(len(profile.open_slots_for_day(day)) for day in profile.working_days)
+
+
+def analyze_timetable_feasibility(state: ScheduleState) -> list[str]:
+    """Return the concrete arithmetic reasons this activity set cannot be timetabled.
+
+    These are necessary conditions derived by counting, with no OR-Tools involvement, so
+    each one names a REAL blocking constraint rather than guessing. An empty list means
+    no counting argument rules the timetable out; it does NOT promise the timetable is
+    feasible, because resource and availability interactions can still block it. Only a
+    solver run can establish feasibility, and only an UNSAT proof can establish
+    infeasibility.
+    """
+    blockers: list[str] = []
+    profile = state.profile
+    slots_per_week = _schedulable_slots_per_week(profile)
+    groups_by_id = {group.id: group for group in state.groups}
+    people_by_id = {person.id: person for person in state.people}
+
+    group_demand: dict[str, int] = {}
+    person_demand: dict[str, int] = {}
+    for activity in state.activities:
+        group_demand[activity.group_id] = (
+            group_demand.get(activity.group_id, 0) + activity.duration_slots
+        )
+        for instructor_id in activity_instructor_ids(activity):
+            person_demand[instructor_id] = (
+                person_demand.get(instructor_id, 0) + activity.duration_slots
+            )
+
+    for group_id, demand in sorted(group_demand.items()):
+        group = groups_by_id.get(group_id)
+        label = group.name if group else group_id
+        if demand > slots_per_week:
+            blockers.append(
+                f"Section '{label}' needs {demand} teaching slot(s) per week but the "
+                f"{'/'.join(d.value for d in profile.working_days)} working week offers "
+                f"only {slots_per_week} schedulable slot(s) after the operating window "
+                "and breaks are applied."
+            )
+            continue
+        if group is not None and group.availability:
+            available = len(
+                {
+                    (day, slot)
+                    for day, slot in expand_windows(group.availability)
+                    if slot in set(profile.open_slots_for_day(day))
+                }
+            )
+            if demand > available:
+                blockers.append(
+                    f"Section '{label}' needs {demand} teaching slot(s) per week but is "
+                    f"only available for {available} schedulable slot(s)."
+                )
+
+    for person_id, demand in sorted(person_demand.items()):
+        person = people_by_id.get(person_id)
+        label = person.name if person else person_id
+        if person is None or not person.availability:
+            continue
+        available = len(
+            {
+                (day, slot)
+                for day, slot in expand_windows(person.availability)
+                if slot in set(profile.open_slots_for_day(day))
+            }
+        )
+        if demand > available:
+            blockers.append(
+                f"Instructor '{label}' is assigned {demand} teaching slot(s) per week but "
+                f"is only available for {available} schedulable slot(s)."
+            )
+
+    rooms_by_type: dict[ResourceType, list[Resource]] = {}
+    for resource in state.resources:
+        rooms_by_type.setdefault(resource.resource_type, []).append(resource)
+
+    type_demand: dict[ResourceType, int] = {}
+    for activity in state.activities:
+        type_demand[activity.required_resource_type] = (
+            type_demand.get(activity.required_resource_type, 0) + activity.duration_slots
+        )
+    for resource_type, demand in sorted(type_demand.items(), key=lambda item: item[0].value):
+        rooms = rooms_by_type.get(resource_type, [])
+        capacity_slots = len(rooms) * slots_per_week
+        if demand > capacity_slots:
+            blockers.append(
+                f"The timetable needs {demand} slot(s) of '{resource_type.value}' but the "
+                f"institution has {len(rooms)} such room(s), offering only "
+                f"{capacity_slots} room-slot(s) per week."
+            )
+
+    return blockers
+
+
+def validate_workspace_catalog(state: ScheduleState) -> ValidationResult:
+    """Independently verify a freshly created academic workspace before it is committed.
+
+    A workspace holds the catalog and the unscheduled activity set; it holds no
+    assignments, so this checks structural integrity and the counting conditions that
+    make a timetable possible at all. It never produces or approves a placement: the
+    timetable still has to come from OR-Tools and pass `validate_schedule`.
+
+    Zero dependencies on OR-Tools, Gemini, Streamlit, or Firestore.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    profile = state.profile
+
+    if state.timezone != profile.timezone:
+        errors.append(
+            f"Workspace timezone '{state.timezone}' does not match the institution "
+            f"profile's timezone '{profile.timezone}'."
+        )
+
+    if state.assignments:
+        errors.append(
+            f"A newly created workspace must hold no timetable placements, but "
+            f"{len(state.assignments)} assignment(s) are present. The timetable must come "
+            "from the solver and pass independent validation."
+        )
+
+    _check_subject_requirement_references(state, errors)
+
+    people_by_id = {person.id: person for person in state.people}
+    groups_by_id = {group.id: group for group in state.groups}
+
+    for activity in state.activities:
+        missing = sorted(
+            pid for pid in activity_instructor_ids(activity) if pid not in people_by_id
+        )
+        if missing:
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) references unknown "
+                f"instructor(s) {missing}."
+            )
+        group = groups_by_id.get(activity.group_id)
+        if group is None:
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) references unknown student "
+                f"group '{activity.group_id}'."
+            )
+            continue
+        compatible = [
+            resource
+            for resource in state.resources
+            if is_primary_resource_compatible(
+                resource, activity.required_resource_type, group.size
+            )
+        ]
+        if not compatible:
+            errors.append(
+                f"No room of type '{activity.required_resource_type.value}' has capacity "
+                f">= {group.size} for section '{group.name}', so '{activity.title}' can "
+                "never be placed. Add a large enough room or reduce the section size."
+            )
+        for additional_type in activity.additional_resource_types:
+            if not any(
+                is_additional_resource_compatible(resource, (additional_type,))
+                for resource in state.resources
+            ):
+                errors.append(
+                    f"No resource of type '{additional_type.value}' exists for "
+                    f"'{activity.title}'."
+                )
+
+    scheduled_group_ids = {activity.group_id for activity in state.activities}
+    sections_without_classes = sorted(
+        group.name for group in state.groups if group.id not in scheduled_group_ids
+    )
+    if sections_without_classes:
+        errors.append(
+            f"Section(s) {sections_without_classes} have no classes at all, so creating "
+            "them would leave an empty cohort."
+        )
+
+    for person in state.people:
+        if not person.availability:
+            errors.append(
+                f"Instructor '{person.name}' has no availability, so no class can be "
+                "assigned to them. State their availability or use the institution's "
+                "configured operating window explicitly."
+            )
+            continue
+        outside = sorted(
+            f"{day.value} slot {slot}"
+            for day, slot in expand_windows(person.availability)
+            if slot not in set(profile.open_slots_for_day(day))
+        )
+        if outside:
+            warnings.append(
+                f"Instructor '{person.name}' states availability outside the institution's "
+                f"schedulable time ({len(outside)} slot(s), first: {outside[0]}); that time "
+                "can never be used."
+            )
+
+    for group in state.groups:
+        if not group.availability:
+            errors.append(
+                f"Section '{group.name}' has no availability, so nothing can be scheduled "
+                "for it. State its availability or use the institution's configured "
+                "operating window explicitly."
+            )
+
+    errors.extend(analyze_timetable_feasibility(state))
+
+    return ValidationResult(
+        passed=not errors,
+        errors=errors,
+        warnings=warnings,
+        checked_constraints=list(WORKSPACE_CHECKED_CONSTRAINTS),
+    )
 
 
 def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]) -> None:

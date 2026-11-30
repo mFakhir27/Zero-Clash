@@ -1013,7 +1013,7 @@ class ChangeHistoryEntry(BaseModel):
 
     revision_number: int = Field(ge=1)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    operation: OperationType | Literal["SEED", "RESET", "MIGRATE"]
+    operation: OperationType | Literal["SEED", "RESET", "MIGRATE", "WORKSPACE"]
     actor: str = Field(default="system", min_length=1)
     summary: str = Field(min_length=1)
     proposal_id: str | None = None

@@ -5,8 +5,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from zeroclash.domain.models import (
     SLOTS_PER_DAY,
     ActivityTimeRequirement,
+    BreakWindow,
     DayOfWeek,
     EntityUnavailability,
+    InstitutionProfile,
+    InstitutionType,
     ResourceType,
     TimeWindow,
 )
@@ -267,6 +270,272 @@ class AddActivityRequest(BaseModel):
         """Validate explicit hard-requirement start slots fall inside operating hours and dedupe."""
         validated = _validate_optional_slots(slots)
         return _dedupe_preserve_order(validated if validated is not None else [])
+
+
+class InstitutionProfileRequest(BaseModel):
+    """The institution configuration an administrator is asking ZeroClash to adopt.
+
+    Only settings both the solver and the independent validator enforce can be
+    requested here; `to_profile()` returns the validated domain model, so an
+    unschedulable configuration is refused before anything is written.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    institution_type: InstitutionType
+    timezone: str = Field(default="Asia/Karachi", min_length=1)
+    working_days: list[DayOfWeek] = Field(min_length=1)
+    day_start_slot: int = Field(default=0, ge=0, lt=SLOTS_PER_DAY)
+    day_end_slot: int = Field(default=SLOTS_PER_DAY, gt=0, le=SLOTS_PER_DAY)
+    default_period_slots: int = Field(default=2, gt=0, le=SLOTS_PER_DAY)
+    breaks: list[BreakWindow] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, value: str) -> str:
+        """Reject whitespace-only institution names."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Institution name cannot be empty or whitespace only.")
+        return cleaned
+
+    def to_profile(self) -> InstitutionProfile:
+        """Return the validated InstitutionProfile this request describes."""
+        return InstitutionProfile(
+            name=self.name,
+            institution_type=self.institution_type,
+            timezone=self.timezone,
+            working_days=list(self.working_days),
+            day_start_slot=self.day_start_slot,
+            day_end_slot=self.day_end_slot,
+            default_period_slots=self.default_period_slots,
+            breaks=list(self.breaks),
+        )
+
+
+class _DraftAvailabilityMixin(BaseModel):
+    """Shared availability contract for every draft entity in a workspace request.
+
+    A draft either states its own windows or explicitly opts into the institution's
+    configured operating window. Saying nothing is NOT a third option that silently
+    means "always available": the service raises a focused question instead.
+    """
+
+    availability: list[TimeWindow] = Field(default_factory=list)
+    use_institution_default_availability: bool = False
+
+    @model_validator(mode="after")
+    def _reject_contradictory_availability(self) -> "_DraftAvailabilityMixin":
+        """Explicit windows and the institution default are mutually exclusive."""
+        if self.availability and self.use_institution_default_availability:
+            raise ValueError(
+                "A draft entity specifies explicit availability windows and also requests "
+                "the institution default; choose exactly one."
+            )
+        return self
+
+
+class WorkspaceInstructorRequest(_DraftAvailabilityMixin):
+    """A new instructor in a workspace being created, identified only by `client_ref`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_ref: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    role: str = Field(default="faculty", min_length=1)
+
+    @field_validator("client_ref", "name", "role")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        """Reject whitespace-only draft text fields."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Instructor client_ref, name, and role cannot be blank.")
+        return cleaned
+
+
+class WorkspaceGroupRequest(_DraftAvailabilityMixin):
+    """A new academic section in a workspace being created, identified by `client_ref`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_ref: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    size: int = Field(gt=0)
+    department: str = ""
+    program: str = ""
+    academic_level: str = ""
+    section: str = ""
+
+    @field_validator("client_ref", "name")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        """Reject whitespace-only draft text fields."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Group client_ref and name cannot be blank.")
+        return cleaned
+
+
+class WorkspaceResourceRequest(BaseModel):
+    """A new room or piece of equipment in a workspace being created."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_ref: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    resource_type: ResourceType
+    capacity: int = Field(gt=0)
+    operating_hours: list[TimeWindow] = Field(default_factory=list)
+    use_institution_default_operating_hours: bool = False
+
+    @field_validator("client_ref", "name")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        """Reject whitespace-only draft text fields."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Resource client_ref and name cannot be blank.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _reject_contradictory_hours(self) -> "WorkspaceResourceRequest":
+        """Explicit operating hours and the institution default are mutually exclusive."""
+        if self.operating_hours and self.use_institution_default_operating_hours:
+            raise ValueError(
+                f"Resource '{self.client_ref}' specifies explicit operating hours and also "
+                "requests the institution default; choose exactly one."
+            )
+        return self
+
+
+class WorkspaceSubjectRequest(BaseModel):
+    """A weekly teaching requirement in a workspace being created.
+
+    `instructor_refs` is the administrator's explicit authorization of who may lead
+    this subject. There is no inference: an empty list is rejected outright.
+    `duration_slots` omitted means "use the institution's default period length".
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_ref: str = Field(min_length=1)
+    subject: str = Field(min_length=1)
+    group_ref: str = Field(min_length=1)
+    instructor_refs: list[str] = Field(min_length=1)
+    co_instructor_refs: list[str] = Field(default_factory=list)
+    sessions_per_week: int = Field(default=1, gt=0, le=SLOTS_PER_DAY)
+    duration_slots: int | None = Field(default=None, gt=0, le=SLOTS_PER_DAY)
+    required_resource_type: ResourceType
+    additional_resource_types: list[ResourceType] = Field(default_factory=list)
+    preferred_days: list[DayOfWeek] = Field(default_factory=list)
+    preferred_start_slots: list[int] = Field(default_factory=list)
+
+    @field_validator("client_ref", "subject", "group_ref")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        """Reject whitespace-only draft text fields."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Subject client_ref, subject, and group_ref cannot be blank.")
+        return cleaned
+
+    @field_validator("instructor_refs", "co_instructor_refs")
+    @classmethod
+    def _clean_refs(cls, values: list[str]) -> list[str]:
+        """Strip, reject blanks, and deduplicate instructor references."""
+        return _clean_co_person_ids(values)
+
+    @field_validator("preferred_start_slots")
+    @classmethod
+    def _check_preferred_slots(cls, slots: list[int]) -> list[int]:
+        """Validate preferred start slots fall inside the fixed daily grid."""
+        validated = _validate_optional_slots(slots)
+        return _dedupe_preserve_order(validated if validated is not None else [])
+
+    @model_validator(mode="after")
+    def _validate_instructor_roles(self) -> "WorkspaceSubjectRequest":
+        """Keep permanent co-instructors disjoint from the eligible-lead pool."""
+        overlap = sorted(set(self.instructor_refs) & set(self.co_instructor_refs))
+        if overlap:
+            raise ValueError(
+                f"Subject '{self.client_ref}': {overlap} appear as both an eligible lead "
+                "instructor and a permanent co-instructor; choose one role."
+            )
+        return self
+
+
+class CreateInstitutionWorkspaceRequest(BaseModel):
+    """Request to create the academic workspace of ONE college or university.
+
+    This writes the academic catalog and the unscheduled activity set. It writes NO
+    assignments: the timetable itself is produced afterwards by the existing OR-Tools
+    generation path and must pass independent validation before it can be committed.
+
+    Every entity is addressed by a request-scoped `client_ref`; Python resolves the
+    references and generates all persistent IDs, so the model never mints a database
+    identifier.
+
+    `confirm_replace_existing` must be set explicitly to overwrite a workspace that
+    already holds academic data, so an existing institution cannot be lost by accident.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile: InstitutionProfileRequest
+    instructors: list[WorkspaceInstructorRequest] = Field(min_length=1)
+    groups: list[WorkspaceGroupRequest] = Field(min_length=1)
+    resources: list[WorkspaceResourceRequest] = Field(min_length=1)
+    subjects: list[WorkspaceSubjectRequest] = Field(min_length=1)
+    confirm_replace_existing: bool = False
+
+    @model_validator(mode="after")
+    def _validate_references(self) -> "CreateInstitutionWorkspaceRequest":
+        """Enforce unique client_refs per kind and fully resolvable subject references."""
+        for label, drafts in (
+            ("instructor", self.instructors),
+            ("group", self.groups),
+            ("resource", self.resources),
+            ("subject", self.subjects),
+        ):
+            seen: set[str] = set()
+            for draft in drafts:
+                if draft.client_ref in seen:
+                    raise ValueError(
+                        f"Duplicate {label} client_ref '{draft.client_ref}'; every draft "
+                        "entity needs its own unique reference."
+                    )
+                seen.add(draft.client_ref)
+
+        instructor_refs = {draft.client_ref for draft in self.instructors}
+        group_refs = {draft.client_ref for draft in self.groups}
+
+        for subject in self.subjects:
+            if subject.group_ref not in group_refs:
+                raise ValueError(
+                    f"Subject '{subject.client_ref}' references group_ref "
+                    f"'{subject.group_ref}', which is not declared in groups."
+                )
+            unknown = sorted(
+                ref
+                for ref in (*subject.instructor_refs, *subject.co_instructor_refs)
+                if ref not in instructor_refs
+            )
+            if unknown:
+                raise ValueError(
+                    f"Subject '{subject.client_ref}' references instructor_ref(s) "
+                    f"{unknown}, which are not declared in instructors."
+                )
+
+        used_group_refs = {subject.group_ref for subject in self.subjects}
+        orphan_groups = sorted(group_refs - used_group_refs)
+        if orphan_groups:
+            raise ValueError(
+                f"Group(s) {orphan_groups} have no subject requirements, so they would be "
+                "created with no classes at all. Give each section its subjects, or drop it."
+            )
+        return self
 
 
 class UpdateActivityRequest(BaseModel):

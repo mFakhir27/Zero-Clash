@@ -1,6 +1,7 @@
 """Abstract repository contract decoupling business logic from storage backends."""
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 from zeroclash.domain.models import (
     ChangeHistoryEntry,
@@ -24,6 +25,31 @@ class ScheduleRepository(ABC):
     @abstractmethod
     def initialize_if_empty(self, seed_state: ScheduleState) -> ScheduleState:
         """Seed the repository only if no active schedule exists yet."""
+
+    @abstractmethod
+    def backup_store(self) -> Path | None:
+        """Snapshot the current record so a destructive replacement stays recoverable.
+
+        Returns the backup location, or None when nothing is stored yet.
+        """
+
+    @abstractmethod
+    def describe_existing_workspace(self) -> dict[str, object] | None:
+        """Summarize the stored institution without modifying it, or None if empty."""
+
+    @abstractmethod
+    def initialize_workspace(
+        self,
+        workspace_state: ScheduleState,
+        actor: str = "human",
+        summary: str = "Created a new institution workspace.",
+    ) -> tuple[ScheduleState, Path | None]:
+        """Replace the active schedule with a new institution workspace at revision 1.
+
+        Must back up the previous record first, keep the change history append-only, and
+        mark every pending proposal stale. Returns the committed state and the backup
+        path (None when nothing was stored).
+        """
 
     @abstractmethod
     def reset_to_seed(

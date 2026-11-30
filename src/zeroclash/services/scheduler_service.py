@@ -4,6 +4,8 @@ from collections.abc import Callable
 import re
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from zeroclash.domain.disruption import detect_affected_activity_ids
 from zeroclash.domain.exceptions import (
     EntityNotFoundError,
@@ -17,18 +19,23 @@ from zeroclash.domain.models import (
     EntityUnavailability,
     GenerationProposalContext,
     Group,
+    InstitutionProfile,
     OperationType,
     Person,
     ProposalStatus,
     RepairProposalContext,
+    Resource,
+    ResourceType,
     ScheduleProposal,
     ScheduleState,
+    SubjectRequirement,
     TimeWindow,
     activity_instructor_ids,
     compute_catalog_additions_fingerprint,
     compute_generation_context_fingerprint,
     compute_repair_context_fingerprint,
     compute_schedule_state_fingerprint,
+    expand_subject_requirements,
     institution_default_operating_windows,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
@@ -37,17 +44,58 @@ from zeroclash.domain.models import (
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
+    CreateInstitutionWorkspaceRequest,
     DraftGroupRequest,
     DraftPersonRequest,
     GenerateTimetableRequest,
     RepairScheduleRequest,
     UpdateActivityRequest,
+    WorkspaceResourceRequest,
 )
 from zeroclash.repository.base import ScheduleRepository
 from zeroclash.services.diff import compute_schedule_diff
 from zeroclash.solver.engine import solve_schedule
 from zeroclash.solver.status import SolverOutcomeStatus, SolverResult, describe_solver_status
-from zeroclash.validator.deterministic import ValidationResult, validate_schedule
+from zeroclash.validator.deterministic import (
+    ValidationResult,
+    validate_schedule,
+    validate_workspace_catalog,
+)
+
+_ROOM_RESOURCE_TYPES: frozenset[ResourceType] = frozenset(
+    {
+        ResourceType.LECTURE_HALL,
+        ResourceType.COMPUTER_LAB,
+        ResourceType.SEMINAR_ROOM,
+    }
+)
+
+
+class WorkspaceSetupResult(BaseModel):
+    """Outcome of creating one institution workspace.
+
+    `timetable_generated` is deliberately absent: creating a workspace writes the
+    academic catalog and the UNSCHEDULED activity set only. The timetable itself still
+    has to be produced by OR-Tools and pass independent validation, so this result can
+    never be mistaken for a finished timetable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    institution_name: str
+    institution_type: str
+    revision_number: int
+    replaced_existing: bool
+    backup_path: str | None = None
+    people_created: int
+    groups_created: int
+    resources_created: int
+    subject_requirements_created: int
+    activities_created: int
+    total_weekly_slots_required: int
+    schedulable_slots_per_week: int
+    warnings: list[str] = Field(default_factory=list)
+    summary: str
 
 _APPROVABLE_SOLVER_STATUSES = frozenset(
     {SolverOutcomeStatus.OPTIMAL.value, SolverOutcomeStatus.FEASIBLE.value}
@@ -177,25 +225,31 @@ class SchedulerService:
         name: str,
         availability: list[TimeWindow],
         use_institution_default: bool,
+        profile: InstitutionProfile | None = None,
+        opt_in_field: str = "use_institution_default_availability",
     ) -> list[TimeWindow]:
         """Resolve a draft entity's availability without ever inventing one.
 
         Availability comes from exactly two places: explicit windows in the request, or
-        an explicit opt-in to the institution's configured operating window. Silence is
-        never treated as consent -- it raises a focused question instead, because a
+        an explicit opt-in to the institution's own configured operating window. Silence
+        is never treated as consent -- it raises a focused question instead, because a
         guessed availability window would silently decide when real people must work.
+
+        The institution default is derived from `profile` (the institution being created
+        or the active one), never from a hardcoded week.
         """
         if availability:
             return [window.model_copy(deep=True) for window in availability]
+        effective_profile = profile or InstitutionProfile()
         if use_institution_default:
-            return institution_default_operating_windows()
+            return institution_default_operating_windows(effective_profile)
         raise ScheduleValidationError(
             [
                 f"New {kind} '{name}' (client_ref='{client_ref}') has no availability windows, "
                 f"and ZeroClash never invents availability. Please either provide explicit "
-                f"availability windows for '{client_ref}', or confirm the institution's standard "
-                "operating window (Mon-Fri 08:00-18:00, excluding the Friday 13:00-14:30 Jummah "
-                "break) by setting use_institution_default_availability=true for that draft."
+                f"availability windows for '{client_ref}', or confirm the institution's "
+                f"configured operating window ({effective_profile.describe()}) by setting "
+                f"{opt_in_field}=true for that draft."
             ]
         )
 
@@ -514,6 +568,259 @@ class SchedulerService:
         for act_id in request.affected_activity_ids:
             if act_id not in activities_by_id:
                 raise EntityNotFoundError("activity", act_id)
+
+    def _resolve_workspace_resource_hours(
+        self,
+        draft: WorkspaceResourceRequest,
+        profile: InstitutionProfile,
+    ) -> list[TimeWindow]:
+        """Resolve a new room's operating hours without ever inventing them."""
+        if draft.operating_hours:
+            return [window.model_copy(deep=True) for window in draft.operating_hours]
+        if draft.use_institution_default_operating_hours:
+            return institution_default_operating_windows(profile)
+        raise ScheduleValidationError(
+            [
+                f"New room '{draft.name}' (client_ref='{draft.client_ref}') has no operating "
+                "hours, and ZeroClash never invents them. Either provide explicit operating "
+                f"hours, or confirm the institution's configured operating window "
+                f"({profile.describe()}) by setting "
+                "use_institution_default_operating_hours=true for that room."
+            ]
+        )
+
+    def create_institution_workspace(
+        self,
+        request: CreateInstitutionWorkspaceRequest,
+        actor: str = "human",
+    ) -> WorkspaceSetupResult:
+        """Create the academic workspace of one college or university, atomically.
+
+        This writes the institution profile, the academic catalog (instructors,
+        sections, rooms), the weekly teaching requirements, and the UNSCHEDULED activity
+        set expanded from them. It writes no assignments: the timetable is produced
+        afterwards by `generate_full_timetable`, which runs OR-Tools and independent
+        validation exactly as it always has.
+
+        Safety properties:
+
+        * An existing workspace holding academic data is never replaced unless the
+          request sets `confirm_replace_existing`, and the refusal names what would be
+          lost.
+        * The previous record is backed up to a timestamped JSON file before any write.
+        * The whole catalog is validated by the independent deterministic validator
+          BEFORE anything is persisted; on any error nothing is written at all.
+        * Python generates every persistent ID. The caller supplies only request-scoped
+          `client_ref`s, so the model never mints a database identifier.
+        """
+        if not isinstance(request, CreateInstitutionWorkspaceRequest):
+            raise ScheduleValidationError(
+                ["Workspace creation requires a valid CreateInstitutionWorkspaceRequest."]
+            )
+
+        profile = request.profile.to_profile()
+        existing = self.repository.describe_existing_workspace()
+        holds_academic_data = bool(existing) and bool(
+            existing.get("people") or existing.get("groups") or existing.get("activities")
+        )
+
+        if holds_academic_data and not request.confirm_replace_existing:
+            assert existing is not None
+            raise ScheduleValidationError(
+                [
+                    "This would replace the existing workspace for "
+                    f"'{existing['institution_name']}' "
+                    f"({existing['institution_type']}, revision "
+                    f"#{existing['revision_number']}): "
+                    f"{existing['people']} instructor(s), {existing['groups']} section(s), "
+                    f"{existing['resources']} room(s), {existing['activities']} class(es), "
+                    f"and {existing['assignments']} timetable placement(s) would no longer "
+                    "be the active workspace. The previous record is backed up first, but "
+                    "ZeroClash will not overwrite an institution by accident. Confirm "
+                    "explicitly with confirm_replace_existing=true."
+                ]
+            )
+
+        taken_ids: set[str] = set()
+        warnings: list[str] = []
+
+        # --- instructors -------------------------------------------------
+        people: list[Person] = []
+        person_id_by_ref: dict[str, str] = {}
+        names_seen: dict[str, str] = {}
+        for draft in request.instructors:
+            folded = draft.name.strip().casefold()
+            if folded in names_seen:
+                raise ScheduleValidationError(
+                    [
+                        f"Two instructors in this request are both named '{draft.name}' "
+                        f"(client_ref='{names_seen[folded]}' and "
+                        f"client_ref='{draft.client_ref}'). An ambiguous name is never "
+                        "silently treated as two different people: give each a "
+                        "distinguishing name."
+                    ]
+                )
+            names_seen[folded] = draft.client_ref
+            person_id = _generate_unique_entity_id("inst", draft.name, taken_ids)
+            taken_ids.add(person_id)
+            person_id_by_ref[draft.client_ref] = person_id
+            people.append(
+                Person(
+                    id=person_id,
+                    name=draft.name,
+                    role=draft.role,
+                    availability=self._resolve_draft_availability(
+                        kind="instructor",
+                        client_ref=draft.client_ref,
+                        name=draft.name,
+                        availability=draft.availability,
+                        use_institution_default=draft.use_institution_default_availability,
+                        profile=profile,
+                    ),
+                )
+            )
+
+        # --- sections ----------------------------------------------------
+        groups: list[Group] = []
+        group_id_by_ref: dict[str, str] = {}
+        group_names_seen: dict[str, str] = {}
+        for draft in request.groups:
+            folded = draft.name.strip().casefold()
+            if folded in group_names_seen:
+                raise ScheduleValidationError(
+                    [
+                        f"Two sections in this request are both named '{draft.name}' "
+                        f"(client_ref='{group_names_seen[folded]}' and "
+                        f"client_ref='{draft.client_ref}'). Give each section a "
+                        "distinguishing name."
+                    ]
+                )
+            group_names_seen[folded] = draft.client_ref
+            group_id = _generate_unique_entity_id("grp", draft.name, taken_ids)
+            taken_ids.add(group_id)
+            group_id_by_ref[draft.client_ref] = group_id
+            groups.append(
+                Group(
+                    id=group_id,
+                    name=draft.name,
+                    size=draft.size,
+                    availability=self._resolve_draft_availability(
+                        kind="student section",
+                        client_ref=draft.client_ref,
+                        name=draft.name,
+                        availability=draft.availability,
+                        use_institution_default=draft.use_institution_default_availability,
+                        profile=profile,
+                    ),
+                    department=draft.department,
+                    program=draft.program,
+                    academic_level=draft.academic_level,
+                    section=draft.section,
+                )
+            )
+
+        # --- rooms and equipment -----------------------------------------
+        resources: list[Resource] = []
+        for draft in request.resources:
+            prefix = "room" if draft.resource_type in _ROOM_RESOURCE_TYPES else "eq"
+            resource_id = _generate_unique_entity_id(prefix, draft.name, taken_ids)
+            taken_ids.add(resource_id)
+            resources.append(
+                Resource(
+                    id=resource_id,
+                    name=draft.name,
+                    resource_type=draft.resource_type,
+                    capacity=draft.capacity,
+                    operating_hours=self._resolve_workspace_resource_hours(draft, profile),
+                )
+            )
+
+        # --- weekly teaching requirements --------------------------------
+        requirements: list[SubjectRequirement] = []
+        for draft in request.subjects:
+            requirement_id = _generate_unique_entity_id(
+                "req", f"{draft.subject}_{draft.group_ref}", taken_ids
+            )
+            taken_ids.add(requirement_id)
+            requirements.append(
+                SubjectRequirement(
+                    id=requirement_id,
+                    subject=draft.subject,
+                    group_id=group_id_by_ref[draft.group_ref],
+                    instructor_ids=[person_id_by_ref[ref] for ref in draft.instructor_refs],
+                    co_instructor_ids=[
+                        person_id_by_ref[ref] for ref in draft.co_instructor_refs
+                    ],
+                    sessions_per_week=draft.sessions_per_week,
+                    duration_slots=draft.duration_slots or profile.default_period_slots,
+                    required_resource_type=draft.required_resource_type,
+                    additional_resource_types=list(draft.additional_resource_types),
+                    preferred_days=list(draft.preferred_days),
+                    preferred_start_slots=list(draft.preferred_start_slots),
+                )
+            )
+
+        groups_by_id = {group.id: group for group in groups}
+        activities = expand_subject_requirements(
+            requirements,
+            groups_by_id=groups_by_id,
+            existing_activity_ids=sorted(taken_ids),
+        )
+
+        workspace_state = ScheduleState(
+            revision_number=1,
+            timezone=profile.timezone,
+            profile=profile,
+            people=people,
+            groups=groups,
+            resources=resources,
+            subject_requirements=requirements,
+            activities=activities,
+            assignments=[],
+        )
+
+        # Independent deterministic validation BEFORE anything is written.
+        catalog_check = validate_workspace_catalog(workspace_state)
+        warnings.extend(catalog_check.warnings)
+        if not catalog_check.passed:
+            raise ScheduleValidationError(catalog_check.errors)
+
+        weekly_slots_required = sum(
+            requirement.total_slots_per_week() for requirement in requirements
+        )
+        schedulable_slots = sum(
+            len(profile.open_slots_for_day(day)) for day in profile.working_days
+        )
+        summary = (
+            f"Created {profile.institution_type.value} workspace '{profile.name}': "
+            f"{len(people)} instructor(s), {len(groups)} section(s), "
+            f"{len(resources)} room(s)/resource(s), {len(requirements)} subject "
+            f"requirement(s) expanded into {len(activities)} unscheduled class(es). "
+            "No timetable placements were written."
+        )
+
+        committed, backup_path = self.repository.initialize_workspace(
+            workspace_state,
+            actor=actor,
+            summary=summary,
+        )
+
+        return WorkspaceSetupResult(
+            institution_name=profile.name,
+            institution_type=profile.institution_type.value,
+            revision_number=committed.revision_number,
+            replaced_existing=holds_academic_data,
+            backup_path=str(backup_path) if backup_path is not None else None,
+            people_created=len(committed.people),
+            groups_created=len(committed.groups),
+            resources_created=len(committed.resources),
+            subject_requirements_created=len(committed.subject_requirements),
+            activities_created=len(committed.activities),
+            total_weekly_slots_required=weekly_slots_required,
+            schedulable_slots_per_week=schedulable_slots,
+            warnings=warnings,
+            summary=summary,
+        )
 
     def propose_add(self, request: AddActivityRequest) -> ScheduleProposal:
         """Propose adding a new activity without moving, modifying, or removing existing ones.
