@@ -91,6 +91,8 @@ class AgentExecutionTrace(BaseModel):
     recovery_events: list[str] = Field(default_factory=list)
     used_stateless_fallback: bool = False
     clarification_requested: bool = False
+    completion_check_count: int = 0
+    incomplete_workflow_steps: list[str] = Field(default_factory=list)
 
 
 class AgentTurnResult(BaseModel):
