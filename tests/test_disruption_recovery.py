@@ -619,3 +619,74 @@ def test_a_substitution_must_actually_change_the_instructor() -> None:
             to_person_id="inst_a",
             subject_requirement_id="req_1",
         )
+
+
+# ------------------------------------------------- regression: substitution scope
+
+
+def _room_closure(repo: LocalJsonRepository, person_id: str) -> RepairScheduleRequest:
+    """Close the room used by `person_id`'s class for exactly that class period."""
+    state = repo.get_active_schedule()
+    activity = next(a for a in state.activities if a.person_id == person_id)
+    assignment = next(a for a in state.assignments if a.activity_id == activity.id)
+    return RepairScheduleRequest(
+        reason="room closed",
+        unavailable_resources=[
+            EntityUnavailability(
+                entity_id=assignment.resource_id,
+                windows=[
+                    TimeWindow(
+                        day=assignment.day,
+                        start_slot=assignment.start_slot,
+                        end_slot=assignment.end_slot,
+                    )
+                ],
+            )
+        ],
+    )
+
+
+def test_a_room_closure_never_replaces_the_teacher(tmp_path: Path) -> None:
+    """Regression: a closed room must not swap out an instructor who can teach."""
+    repo, service = _scheduled_department(tmp_path)
+
+    plan = service.propose_recovery_alternatives(_room_closure(repo, "inst_nadia"))
+
+    assert plan.has_options
+    for option in plan.alternatives:
+        assert option.repair_context is not None
+        assert option.repair_context.strategy != "SUBSTITUTE_INSTRUCTOR"
+        assert option.repair_context.authorized_substitutions == []
+    assert any("no affected class has an absent lead" in r for r in plan.rejected_strategies)
+
+
+def test_validator_rejects_replacing_an_instructor_who_is_not_absent(tmp_path: Path) -> None:
+    """Regression: even an authorized substitute may not replace a present instructor."""
+    repo, _ = _scheduled_department(tmp_path)
+    baseline = repo.get_active_schedule()
+    activity = next(a for a in baseline.activities if a.person_id == "inst_nadia")
+    candidate = baseline.model_copy(deep=True)
+    candidate.activities = [
+        a.model_copy(update={"person_id": "inst_omar"}) if a.id == activity.id else a
+        for a in candidate.activities
+    ]
+
+    result = validate_schedule(
+        baseline_state=baseline,
+        candidate_state=candidate,
+        operation=OperationType.REPAIR,
+        affected_activity_ids={activity.id},
+        extra_unavailability=_room_closure(repo, "inst_nadia"),
+        authorized_substitutions=[
+            InstructorSubstitution(
+                activity_id=activity.id,
+                from_person_id="inst_nadia",
+                to_person_id="inst_omar",
+                subject_requirement_id="req_db",
+            )
+        ],
+    )
+
+    assert result.passed is False
+    assert any("only an absent instructor may be replaced" in e for e in result.errors)
+    assert "repair_substitutions_require_absent_instructor" in result.checked_constraints

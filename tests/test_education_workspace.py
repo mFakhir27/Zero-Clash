@@ -735,3 +735,52 @@ def test_acceptance_e_the_shipped_cs_department_workspace_still_loads_and_runs(
     assert committed.revision_number == 2
     assert len(committed.assignments) == 11
     _assert_timetable_is_conflict_free(committed)
+
+
+# ------------------------------------------------- agent replacement authorization
+
+
+def test_the_agent_cannot_authorize_replacing_a_workspace_by_itself(tmp_path: Path) -> None:
+    """Regression: a model-supplied confirm flag is never sufficient authorization."""
+    from zeroclash.agent.tools import AgentToolExecutor
+
+    repo, service = _service(tmp_path, seeded=True)
+    executor = AgentToolExecutor(scheduler_service=service, execution_mode="autonomous")
+    executor.start_new_turn(execution_mode="autonomous")
+    arguments = _college_request(confirm_replace_existing=True).model_dump(mode="json")
+
+    refused = executor.execute_tool("create_institution_workspace", arguments, call_id="c1")
+
+    assert refused.payload["ok"] is False
+    assert refused.payload["error_type"] == "HumanAuthorizationRequiredError"
+    assert repo.get_active_schedule().profile.name == "Computer Science Department"
+    assert [e.operation for e in repo.list_history()] == ["SEED"]
+
+    executor.start_new_turn(
+        execution_mode="autonomous", allow_workspace_replace_authorized=True
+    )
+    allowed = executor.execute_tool("create_institution_workspace", arguments, call_id="c2")
+
+    assert allowed.payload["ok"] is True, allowed.payload
+    assert allowed.payload["committed"] is True
+    assert allowed.payload["timetable_generated"] is False
+    assert repo.get_active_schedule().profile.name == "Example College"
+
+
+def test_workspace_creation_is_refused_in_human_approval_mode(tmp_path: Path) -> None:
+    """There is no proposal to approve, so approval mode must not commit one."""
+    from zeroclash.agent.tools import AgentToolExecutor
+
+    repo, service = _service(tmp_path)
+    executor = AgentToolExecutor(scheduler_service=service, execution_mode="approval")
+    executor.start_new_turn(execution_mode="approval")
+
+    outcome = executor.execute_tool(
+        "create_institution_workspace",
+        _college_request().model_dump(mode="json"),
+        call_id="c1",
+    )
+
+    assert outcome.payload["ok"] is False
+    assert outcome.payload["error_type"] == "HumanApprovalRequiredError"
+    assert repo.describe_existing_workspace() is None

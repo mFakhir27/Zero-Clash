@@ -21,7 +21,6 @@ from zeroclash.domain.disruption import (
 from zeroclash.domain.exceptions import EntityNotFoundError, ScheduleValidationError
 from zeroclash.domain.models import (
     DAY_ORDER,
-    DEFAULT_INSTITUTION_TIMEZONE,
     SLOTS_PER_DAY,
     Activity,
     Assignment,
@@ -79,12 +78,15 @@ class _BuiltModel:
 
 
 def _validate_timezone_state(state: ScheduleState) -> None:
-    """Verify institutional timezone matches Asia/Karachi and loads cleanly via ZoneInfo."""
-    if state.timezone != DEFAULT_INSTITUTION_TIMEZONE:
+    """Verify the schedule timezone matches the institution profile and loads cleanly.
+
+    The default Pakistani profile declares Asia/Karachi, so behavior for it is unchanged.
+    """
+    if state.timezone != state.profile.timezone:
         raise ScheduleValidationError(
             [
-                f"Institution timezone must be '{DEFAULT_INSTITUTION_TIMEZONE}', "
-                f"got '{state.timezone}'."
+                f"Institution timezone must be '{state.profile.timezone}' (the "
+                f"institution profile's configured timezone), got '{state.timezone}'."
             ]
         )
     try:

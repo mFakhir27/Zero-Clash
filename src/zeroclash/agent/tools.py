@@ -29,12 +29,14 @@ from zeroclash.domain.models import (
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
+    CreateInstitutionWorkspaceRequest,
     GenerateTimetableRequest,
     RepairScheduleRequest,
     UpdateActivityRequest,
 )
 from zeroclash.services.diff import compute_schedule_diff, format_day_time, format_slot_time
 from zeroclash.services.scheduler_service import SchedulerService
+from zeroclash.validator.deterministic import analyze_timetable_feasibility
 
 APPROVED_TOOL_NAMES: tuple[str, ...] = (
     "get_schedule_overview",
@@ -42,6 +44,9 @@ APPROVED_TOOL_NAMES: tuple[str, ...] = (
     "propose_update",
     "propose_repair",
     "generate_full_timetable",
+    "get_institution_profile",
+    "create_institution_workspace",
+    "propose_recovery_alternatives",
 )
 
 FORBIDDEN_MUTATION_TOOL_NAMES: frozenset[str] = frozenset(
@@ -54,12 +59,25 @@ FORBIDDEN_MUTATION_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 _MUTATING_TOOL_NAMES: frozenset[str] = frozenset(
-    {"propose_add", "propose_update", "propose_repair", "generate_full_timetable"}
+    {
+        "propose_add",
+        "propose_update",
+        "propose_repair",
+        "generate_full_timetable",
+        "create_institution_workspace",
+        "propose_recovery_alternatives",
+    }
 )
 
 
 class _GetScheduleOverviewArgs(BaseModel):
     """Strict empty argument schema for read-only schedule overview."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class _GetInstitutionProfileArgs(BaseModel):
+    """Strict empty argument schema for read-only institution configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -305,6 +323,70 @@ def build_tool_declarations() -> list[dict[str, Any]]:
             ),
             "parameters": _build_tool_parameters(GenerateTimetableRequest),
         },
+        {
+            "type": "function",
+            "name": "get_institution_profile",
+            "description": (
+                "Read-only view of WHICH institution this workspace is and how it is "
+                "configured: institution name and type (college or university), timezone, "
+                "the working week, the daily operating window, every non-schedulable break "
+                "window, the academic structure of each section (department / program or "
+                "stream / academic level / section), the weekly subject requirements with "
+                "the instructors explicitly authorized to lead each subject, and the "
+                "arithmetic reasons (if any) that the current activity set cannot be "
+                "timetabled. ALWAYS call this before building or repairing a timetable: the "
+                "working days and break windows differ between institutions, and every day "
+                "and slot you propose must lie inside this configuration. An empty "
+                "blocking_constraints list does NOT promise the timetable is feasible, only "
+                "that no counting argument rules it out."
+            ),
+            "parameters": _build_tool_parameters(_GetInstitutionProfileArgs),
+        },
+        {
+            "type": "function",
+            "name": "create_institution_workspace",
+            "description": (
+                "Create the academic workspace of ONE new college or university from "
+                "scratch: its institution profile, instructors, academic sections, rooms, "
+                "and weekly subject requirements. Use this when the user is setting up a "
+                "NEW institution that does not exist in the catalog yet (e.g. 'set up "
+                "Example College with First Year ICS A and B'). It writes NO timetable "
+                "placements at all: afterwards call generate_full_timetable to produce the "
+                "actual timetable with OR-Tools. Every instructor, section, room and subject "
+                "is referenced by a short client_ref you choose (e.g. 'ics_1a'); NEVER "
+                "invent a persistent database ID, because Python generates every real ID. "
+                "Each subject MUST list instructor_refs explicitly: ZeroClash never infers "
+                "who is qualified to teach something, so ask the user if you do not know. "
+                "Each instructor, section and room must either give explicit availability / "
+                "operating hours or set the matching use_institution_default_* flag; if you "
+                "do not know, ask the user rather than guessing. This REPLACES the active "
+                "workspace, so if one already holds academic data the call fails unless "
+                "confirm_replace_existing=true -- relay that refusal and ask the user to "
+                "confirm instead of setting the flag yourself. The previous record is always "
+                "backed up first."
+            ),
+            "parameters": _build_tool_parameters(CreateInstitutionWorkspaceRequest),
+        },
+        {
+            "type": "function",
+            "name": "propose_recovery_alternatives",
+            "description": (
+                "Produce up to three genuinely solved and independently validated recovery "
+                "options for a disruption, instead of a single repair. Prefer this over "
+                "propose_repair when a teacher is absent, because it will first try to keep "
+                "every affected class at its exact time and cover it with a replacement "
+                "instructor who is EXPLICITLY authorized for that subject, before "
+                "considering moving the class in time. Replacement instructors are only ever "
+                "drawn from the subject's recorded authorized instructor list; if nobody is "
+                "authorized and free, that option is simply not offered and the reason is "
+                "reported. Options that do not solve or do not pass independent validation "
+                "are never returned, and no hard constraint is ever relaxed to produce one. "
+                "Unaffected classes are not moved unless allow_move_others=true is set, "
+                "which you must not set on your own. Each option is a separate PENDING "
+                "proposal; approving one automatically makes the others stale."
+            ),
+            "parameters": _build_tool_parameters(RepairScheduleRequest),
+        },
     ]
 
 
@@ -444,6 +526,7 @@ class AgentToolExecutor:
 
         self._execution_mode: AgentExecutionMode = execution_mode
         self._allow_move_others_authorized: bool = False
+        self._allow_workspace_replace_authorized: bool = False
         self._session: AgentSessionState | None = None
         self._created_proposal_in_turn: ScheduleProposal | None = None
         self._pending_approval_proposal_in_turn: ScheduleProposal | None = None
@@ -460,6 +543,18 @@ class AgentToolExecutor:
                 GenerateTimetableRequest,
                 self._handle_generate_full_timetable,
             ),
+            "get_institution_profile": (
+                _GetInstitutionProfileArgs,
+                self._handle_get_institution_profile,
+            ),
+            "create_institution_workspace": (
+                CreateInstitutionWorkspaceRequest,
+                self._handle_create_institution_workspace,
+            ),
+            "propose_recovery_alternatives": (
+                RepairScheduleRequest,
+                self._handle_propose_recovery_alternatives,
+            ),
         }
 
     def start_new_turn(
@@ -468,8 +563,10 @@ class AgentToolExecutor:
         execution_mode: AgentExecutionMode | None = None,
         allow_move_others_authorized: bool = False,
         session: AgentSessionState | None = None,
+        allow_workspace_replace_authorized: bool = False,
     ) -> None:
         """Reset per-turn mutation, pending-approval, and idempotency guards for a user turn."""
+        self._allow_workspace_replace_authorized = bool(allow_workspace_replace_authorized)
         self._execution_mode = execution_mode or self.default_execution_mode
         self._allow_move_others_authorized = bool(allow_move_others_authorized)
         self._session = session
@@ -796,7 +893,13 @@ class AgentToolExecutor:
         started: float,
     ) -> ToolInvocationOutcome:
         try:
-            baseline_before = self.scheduler_service.repository.get_active_schedule()
+            # Creating a workspace is valid on an empty store, so it has no baseline to
+            # read; it also produces no proposal, so no displacement check needs one.
+            baseline_before = (
+                None
+                if tool_name == "create_institution_workspace"
+                else self.scheduler_service.repository.get_active_schedule()
+            )
             raw_result = handler(validated_args)
         except ZeroClashError as exc:
             error_msg = str(exc)
@@ -841,9 +944,17 @@ class AgentToolExecutor:
 
         proposal_obj: ScheduleProposal | None = raw_result.pop("_proposal_obj", None)
         raw_result["execution_mode"] = self._execution_mode
-        raw_result["committed"] = False
-        raw_result["committed_revision"] = None
-        raw_result["requires_human_approval"] = False
+        # A handler that commits directly (no proposal to approve, e.g. creating a new
+        # institution workspace, which writes no timetable placements) reports its own
+        # commit truthfully. Proposal-based handlers set none of these, so they keep the
+        # original defaults and the approval/displacement logic below owns them.
+        raw_result["committed"] = raw_result.get("committed", False)
+        raw_result["committed_revision"] = raw_result.get("committed_revision", None)
+        raw_result["requires_human_approval"] = raw_result.get(
+            "requires_human_approval", False
+        )
+        if proposal_obj is None and raw_result.get("committed"):
+            self._mutation_count_in_turn += 1
 
         created_proposal_out: ScheduleProposal | None = None
         committed_proposal_out: ScheduleProposal | None = None
@@ -1218,6 +1329,229 @@ class AgentToolExecutor:
             ],
             "explanation": proposal.summary,
             "_proposal_obj": proposal,
+        }
+
+    def _handle_get_institution_profile(
+        self, _args: _GetInstitutionProfileArgs
+    ) -> dict[str, Any]:
+        """Return the institution's configuration, academic structure, and real blockers."""
+        state = self.scheduler_service.repository.get_active_schedule()
+        profile = state.profile
+        people_by_id = {person.id: person for person in state.people}
+        groups_by_id = {group.id: group for group in state.groups}
+
+        return {
+            "ok": True,
+            "revision_number": state.revision_number,
+            "institution": {
+                "name": profile.name,
+                "institution_type": profile.institution_type.value,
+                "timezone": profile.timezone,
+                "working_days": [day.value for day in profile.working_days],
+                "day_start_slot": profile.day_start_slot,
+                "day_end_slot": profile.day_end_slot,
+                "operating_hours": (
+                    f"{format_slot_time(profile.day_start_slot)}-"
+                    f"{format_slot_time(profile.day_end_slot)}"
+                ),
+                "default_period_slots": profile.default_period_slots,
+                "default_period_minutes": profile.default_period_slots * 30,
+                "schedulable_slots_per_week": sum(
+                    len(profile.open_slots_for_day(day)) for day in profile.working_days
+                ),
+                "breaks": [
+                    {
+                        "name": brk.name,
+                        "day": brk.day.value,
+                        "start_slot": brk.start_slot,
+                        "end_slot": brk.end_slot,
+                        "time_range": brk.clock_label(),
+                    }
+                    for brk in profile.breaks
+                ],
+                "description": profile.describe(),
+            },
+            "slot_legend": {
+                "slots_per_day": 20,
+                "slot_duration_minutes": 30,
+                "grid": "slot 0 = 08:00, slot 10 = 13:00, slot 20 = 18:00 (fixed)",
+                "note": (
+                    "Only days in working_days and slots inside the operating window, "
+                    "excluding every break window, may be used. Both OR-Tools and the "
+                    "independent validator enforce this."
+                ),
+            },
+            "academic_structure": [
+                {
+                    "group_id": group.id,
+                    "name": group.name,
+                    "size": group.size,
+                    "department": group.department,
+                    "program": group.program,
+                    "academic_level": group.academic_level,
+                    "section": group.section,
+                    "academic_path": group.academic_path(),
+                }
+                for group in state.groups
+            ],
+            "subject_requirements": [
+                {
+                    "subject_requirement_id": req.id,
+                    "subject": req.subject,
+                    "group_id": req.group_id,
+                    "group_name": (
+                        groups_by_id[req.group_id].name
+                        if req.group_id in groups_by_id
+                        else req.group_id
+                    ),
+                    "authorized_instructor_ids": list(req.instructor_ids),
+                    "authorized_instructor_names": [
+                        people_by_id[pid].name if pid in people_by_id else pid
+                        for pid in req.instructor_ids
+                    ],
+                    "co_instructor_ids": list(req.co_instructor_ids),
+                    "sessions_per_week": req.sessions_per_week,
+                    "duration_slots": req.duration_slots,
+                    "duration_minutes": req.duration_slots * 30,
+                    "required_resource_type": req.required_resource_type.value,
+                }
+                for req in state.subject_requirements
+            ],
+            "counts": {
+                "people": len(state.people),
+                "groups": len(state.groups),
+                "resources": len(state.resources),
+                "subject_requirements": len(state.subject_requirements),
+                "activities": len(state.activities),
+                "scheduled_activities": len(state.assignments),
+                "unscheduled_activities": len(state.activities) - len(state.assignments),
+            },
+            "blocking_constraints": analyze_timetable_feasibility(state),
+            "feasibility_note": (
+                "blocking_constraints lists counting arguments that make a timetable "
+                "impossible. An empty list does not promise feasibility: only an OR-Tools "
+                "solve can establish that."
+            ),
+        }
+
+    def _handle_create_institution_workspace(
+        self, request: CreateInstitutionWorkspaceRequest
+    ) -> dict[str, Any]:
+        """Create one institution workspace, refusing to commit in Human Approval mode."""
+        if self._execution_mode == "approval":
+            return {
+                "ok": False,
+                "proposal_created": False,
+                "error_type": "HumanApprovalRequiredError",
+                "error": (
+                    "Creating an institution workspace commits a new schedule revision "
+                    "directly and there is no proposal for a human to approve, so it is "
+                    "not permitted in Human Approval mode. Ask the administrator to "
+                    "create the workspace from the Institution Setup screen, or to switch "
+                    "to autonomous execution first."
+                ),
+            }
+
+        existing = self.scheduler_service.repository.describe_existing_workspace()
+        holds_data = bool(existing) and bool(
+            existing.get("people") or existing.get("groups") or existing.get("activities")
+        )
+        # The model's own confirm_replace_existing flag is never sufficient: replacing
+        # an institution needs authorization granted outside the model, by the app.
+        if holds_data and not self._allow_workspace_replace_authorized:
+            assert existing is not None
+            return {
+                "ok": False,
+                "proposal_created": False,
+                "error_type": "HumanAuthorizationRequiredError",
+                "error": (
+                    f"A workspace for '{existing['institution_name']}' already holds "
+                    f"{existing['groups']} section(s) and {existing['activities']} "
+                    "class(es). Replacing it requires the administrator's explicit "
+                    "authorization in the application; setting "
+                    "confirm_replace_existing yourself is not sufficient. Ask the "
+                    "administrator to enable workspace replacement."
+                ),
+            }
+
+        result = self.scheduler_service.create_institution_workspace(
+            request, actor="autonomous_agent"
+        )
+        return {
+            "ok": True,
+            "proposal_created": False,
+            "workspace_created": True,
+            "committed": True,
+            "committed_revision": result.revision_number,
+            "institution_name": result.institution_name,
+            "institution_type": result.institution_type,
+            "replaced_existing": result.replaced_existing,
+            "backup_path": result.backup_path,
+            "people_created": result.people_created,
+            "groups_created": result.groups_created,
+            "resources_created": result.resources_created,
+            "subject_requirements_created": result.subject_requirements_created,
+            "activities_created": result.activities_created,
+            "total_weekly_slots_required": result.total_weekly_slots_required,
+            "schedulable_slots_per_week": result.schedulable_slots_per_week,
+            "warnings": list(result.warnings),
+            "timetable_generated": False,
+            "next_step": (
+                "No timetable placements exist yet. Call generate_full_timetable to "
+                "produce the actual timetable with OR-Tools and independent validation."
+            ),
+            "explanation": result.summary,
+        }
+
+    def _handle_propose_recovery_alternatives(
+        self, request: RepairScheduleRequest
+    ) -> dict[str, Any]:
+        """Return up to three solved, validated recovery options for one disruption."""
+        plan = self.scheduler_service.propose_recovery_alternatives(request)
+
+        options: list[dict[str, Any]] = []
+        for rank, proposal in enumerate(plan.alternatives, start=1):
+            context = proposal.repair_context
+            options.append(
+                {
+                    "rank": rank,
+                    "proposal_id": proposal.proposal_id,
+                    "strategy": context.strategy if context else "RESCHEDULE_AFFECTED",
+                    "summary": proposal.summary,
+                    "solver_status": proposal.solver_status,
+                    "validation_passed": proposal.validation_passed,
+                    "instructor_substitutions": [
+                        {
+                            "activity_id": sub.activity_id,
+                            "from_person_id": sub.from_person_id,
+                            "to_person_id": sub.to_person_id,
+                            "authorized_by_subject_requirement": sub.subject_requirement_id,
+                        }
+                        for sub in (context.authorized_substitutions if context else [])
+                    ],
+                    "moved_activity_ids": list(proposal.moved_activity_ids),
+                    "moved_unaffected_activity_ids": list(
+                        proposal.moved_unaffected_activity_ids
+                    ),
+                }
+            )
+
+        return {
+            "ok": plan.has_options,
+            "proposal_created": plan.has_options,
+            "proposal_id": plan.alternatives[0].proposal_id if plan.has_options else None,
+            "base_revision": plan.base_revision,
+            "affected_activity_ids": list(plan.affected_activity_ids),
+            "alternative_count": len(plan.alternatives),
+            "alternatives": options,
+            "rejected_strategies": list(plan.rejected_strategies),
+            "explanation": plan.summary,
+            "guarantee": (
+                "Every option listed was produced by a real OR-Tools solve and passed the "
+                "independent deterministic validator. No hard constraint was relaxed. "
+                "Approving one option makes the others stale."
+            ),
+            "_proposal_obj": plan.alternatives[0] if plan.has_options else None,
         }
 
     def _handle_propose_repair(self, request: RepairScheduleRequest) -> dict[str, Any]:

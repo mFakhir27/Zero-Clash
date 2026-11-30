@@ -684,3 +684,37 @@ def test_a_configured_profile_survives_a_persistence_round_trip(tmp_path: Path) 
 
     reloaded = LocalJsonRepository(store_path).get_active_schedule()
     assert reloaded.profile.model_dump(mode="json") == profile.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------- regressions
+
+
+def test_solver_accepts_the_profiles_own_timezone() -> None:
+    """Regression: a configurable timezone must be accepted by solver AND validator."""
+    profile = InstitutionProfile(working_days=[DayOfWeek.MON], timezone="Asia/Dubai")
+    state = _single_activity_state(profile, availability_days=[DayOfWeek.MON])
+
+    result = solve_schedule(state, operation=OperationType.GENERATE, timeout_seconds=10.0)
+    assert result.status is SolverOutcomeStatus.OPTIMAL
+
+    candidate = state.model_copy(deep=True)
+    candidate.assignments = list(result.assignments)
+    checked = validate_schedule(state, candidate, OperationType.GENERATE)
+    assert checked.passed is True, checked.errors
+
+
+def test_stripping_a_subject_requirement_link_counts_as_a_definition_change() -> None:
+    """Regression: preservation checks must notice a removed authorization link."""
+    from zeroclash.validator.deterministic import _activity_core_signature
+
+    activity = Activity(
+        id="a1",
+        title="Maths",
+        person_id="p1",
+        group_id="g1",
+        duration_slots=2,
+        required_resource_type=ResourceType.LECTURE_HALL,
+        subject_requirement_id="req_1",
+    )
+    stripped = activity.model_copy(update={"subject_requirement_id": None})
+    assert _activity_core_signature(activity) != _activity_core_signature(stripped)

@@ -1473,12 +1473,14 @@ class SchedulerService:
         request: RepairScheduleRequest,
         active_state: ScheduleState,
         resolved_affected: set[str],
-    ) -> ScheduleProposal | None:
-        """Propose keeping every class at its time and swapping in authorized substitutes.
+    ) -> tuple[ScheduleProposal | None, str]:
+        """Propose swapping in authorized substitutes for absent lead instructors.
 
-        Returns None when this strategy does not apply at all (no authorized, free
-        substitute exists for every affected class). A returned proposal has been solved
-        by OR-Tools and has passed independent validation, or it is not returned.
+        Only a lead instructor who is reported unavailable during a class is ever
+        replaced. A room closure, equipment failure, or co-instructor absence never
+        causes a teacher swap. Returns `(proposal, "")`, or `(None, reason)` when the
+        strategy does not apply or does not solve. A returned proposal has been solved
+        by OR-Tools and has passed independent validation.
         """
         blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
             request
@@ -1489,10 +1491,18 @@ class SchedulerService:
 
         substitutions: list[InstructorSubstitution] = []
         activities_by_id = {a.id: a for a in active_state.activities}
+        assignments_by_id = {a.activity_id: a for a in active_state.assignments}
         for activity_id in sorted(resolved_affected):
             activity = activities_by_id.get(activity_id)
-            if activity is None:
-                return None
+            assignment = assignments_by_id.get(activity_id)
+            if activity is None or assignment is None:
+                continue
+            absent_slots = blocked_people.get(activity.person_id, set())
+            if not any(
+                (assignment.day, slot) in absent_slots
+                for slot in range(assignment.start_slot, assignment.end_slot)
+            ):
+                continue
             eligible = self._eligible_substitutes(
                 active_state,
                 activity,
@@ -1500,7 +1510,10 @@ class SchedulerService:
                 blocked_person_slots=blocked_people,
             )
             if not eligible:
-                return None
+                return None, (
+                    "no authorized, simultaneously free replacement instructor exists "
+                    f"for '{activity.title}'."
+                )
             assert activity.subject_requirement_id is not None
             substitutions.append(
                 InstructorSubstitution(
@@ -1509,6 +1522,11 @@ class SchedulerService:
                     to_person_id=eligible[0],
                     subject_requirement_id=activity.subject_requirement_id,
                 )
+            )
+
+        if not substitutions:
+            return None, (
+                "does not apply: no affected class has an absent lead instructor."
             )
 
         substitution_by_activity = {s.activity_id: s for s in substitutions}
@@ -1544,7 +1562,10 @@ class SchedulerService:
             SolverOutcomeStatus.OPTIMAL,
             SolverOutcomeStatus.FEASIBLE,
         ):
-            return None
+            return None, (
+                solver_result.message
+                or f"solver ended with status {solver_result.status.value}."
+            )
 
         candidate_state = working_state.model_copy(
             deep=True, update={"assignments": solver_result.assignments}
@@ -1559,13 +1580,13 @@ class SchedulerService:
             authorized_substitutions=substitutions,
         )
         if not validation.passed or validation.errors:
-            return None
+            return None, "; ".join(validation.errors) or "failed independent validation."
 
         diff_report = compute_schedule_diff(
             active_state, candidate_state, affected_activity_ids=resolved_affected
         )
         if diff_report.moved_unaffected_count > 0:
-            return None
+            return None, "would have moved unaffected classes."
 
         people_by_id = {person.id: person for person in active_state.people}
         swap_text = ", ".join(
@@ -1608,7 +1629,7 @@ class SchedulerService:
             validated_context_hash=compute_repair_context_fingerprint(repair_context),
             status=ProposalStatus.PENDING,
         )
-        return self.repository.save_proposal(proposal)
+        return self.repository.save_proposal(proposal), ""
 
     def propose_recovery_alternatives(
         self,
@@ -1659,16 +1680,13 @@ class SchedulerService:
         alternatives: list[ScheduleProposal] = []
         rejected: list[str] = []
 
-        substitution = self._propose_substitution_recovery(
+        substitution, substitution_reason = self._propose_substitution_recovery(
             request, active_state, resolved_affected
         )
         if substitution is not None:
             alternatives.append(substitution)
         else:
-            rejected.append(
-                "SUBSTITUTE_INSTRUCTOR: no authorized, simultaneously free replacement "
-                "instructor exists for every affected class."
-            )
+            rejected.append(f"SUBSTITUTE_INSTRUCTOR: {substitution_reason}")
 
         if len(alternatives) < max_alternatives:
             reschedule = self.propose_repair(

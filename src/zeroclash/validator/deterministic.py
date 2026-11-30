@@ -73,6 +73,7 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "subject_requirements_preserved",
     "subject_requirement_references_valid",
     "repair_substitutions_limited_to_affected_activities",
+    "repair_substitutions_require_absent_instructor",
     "repair_substitutions_authorized_by_subject_requirement",
     "explicit_required_day_slot_constraints_respected",
     "generation_activity_catalog_preserved",
@@ -106,7 +107,7 @@ class ValidationResult(BaseModel):
 
 def _activity_core_signature(
     activity: Activity,
-) -> tuple[str, str, tuple[str, ...], str, int, str, tuple[str, ...]]:
+) -> tuple[str, str, tuple[str, ...], str, int, str, tuple[str, ...], str | None]:
     """Return comparable core definition tuple for activity preservation checks.
 
     Co-instructors are part of an activity's core definition, so silently adding or
@@ -120,6 +121,7 @@ def _activity_core_signature(
         activity.duration_slots,
         activity.required_resource_type.value,
         tuple(rt.value for rt in activity.additional_resource_types),
+        activity.subject_requirement_id,
     )
 
 
@@ -657,12 +659,18 @@ def _check_repair_substitutions(
     affected_ids: set[str],
     substitutions: list[InstructorSubstitution],
     errors: list[str],
+    blocked_people: Mapping[str, set[tuple[DayOfWeek, int]]] | None = None,
 ) -> dict[str, InstructorSubstitution]:
     """Independently re-derive whether each claimed instructor substitution is authorized.
 
     `repair_substitutions_limited_to_affected_activities` - a repair may only change the
     lead instructor of an activity the disruption actually hit. Substituting anyone
     else's class is a silent edit to an unrelated course.
+
+    `repair_substitutions_require_absent_instructor` - the instructor being replaced
+    must actually be reported unavailable during that class. A room closure, an
+    equipment failure, or a co-instructor's absence never justifies replacing a lead
+    instructor who is able to teach.
 
     `repair_substitutions_authorized_by_subject_requirement` - the replacement must
     appear in the `instructor_ids` pool of THAT activity's own subject requirement.
@@ -700,6 +708,27 @@ def _check_repair_substitutions(
                 f"Substitution for '{substitution.activity_id}' claims to replace "
                 f"'{substitution.from_person_id}', but that class is led by "
                 f"'{base_activity.person_id}'."
+            )
+            continue
+        baseline_assignment = next(
+            (
+                a
+                for a in baseline_state.assignments
+                if a.activity_id == substitution.activity_id
+            ),
+            None,
+        )
+        absent_slots = (blocked_people or {}).get(substitution.from_person_id, set())
+        if baseline_assignment is None or not any(
+            (baseline_assignment.day, slot) in absent_slots
+            for slot in range(
+                baseline_assignment.start_slot, baseline_assignment.end_slot
+            )
+        ):
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' replaces "
+                f"'{substitution.from_person_id}', who is not reported unavailable "
+                "during that class; only an absent instructor may be replaced."
             )
             continue
         if base_activity.subject_requirement_id is None:
@@ -761,6 +790,7 @@ def _check_preservation_policy(
     required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
     required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
     authorized_substitutions: list[InstructorSubstitution] | None = None,
+    blocked_people: Mapping[str, set[tuple[DayOfWeek, int]]] | None = None,
 ) -> None:
     """Verify operation-specific preservation and permission rules."""
     base_activities = {a.id: a for a in baseline_state.activities}
@@ -1050,6 +1080,7 @@ def _check_preservation_policy(
             affected_ids=affected_ids,
             substitutions=list(authorized_substitutions or []),
             errors=errors,
+            blocked_people=blocked_people,
         )
 
         for act_id, base_act in base_activities.items():
@@ -1481,6 +1512,7 @@ def validate_schedule(
         required_days_by_activity=required_days_by_activity,
         required_start_slots_by_activity=required_start_slots_by_activity,
         authorized_substitutions=authorized_substitutions,
+        blocked_people=blocked_people,
         errors=errors,
         warnings=warnings,
     )
