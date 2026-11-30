@@ -371,6 +371,43 @@ class EntityUnavailability(BaseModel):
         return cleaned
 
 
+class InstructorSubstitution(BaseModel):
+    """One authorized replacement of an activity's lead instructor during a repair.
+
+    A repair may normally not change an activity's definition at all. A substitution is
+    the single narrowly scoped exception, and it is authorized by exactly one thing: the
+    replacement appears in the `instructor_ids` pool of the activity's own
+    `SubjectRequirement`, which an administrator filled in explicitly.
+    `subject_requirement_id` records which authorization was relied on, so the
+    independent validator can re-derive it without trusting the proposal.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    activity_id: str = Field(min_length=1)
+    from_person_id: str = Field(min_length=1)
+    to_person_id: str = Field(min_length=1)
+    subject_requirement_id: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_distinct_people(self) -> "InstructorSubstitution":
+        """A substitution must actually change who is teaching."""
+        if self.from_person_id == self.to_person_id:
+            raise ValueError(
+                f"Substitution for activity '{self.activity_id}' names "
+                f"'{self.from_person_id}' as both the absent and the replacement "
+                "instructor."
+            )
+        return self
+
+    def describe(self) -> str:
+        """Return a short human-readable description of this substitution."""
+        return (
+            f"{self.activity_id}: {self.from_person_id} -> {self.to_person_id} "
+            f"(authorized by {self.subject_requirement_id})"
+        )
+
+
 class RepairProposalContext(BaseModel):
     """Persisted disruption and policy context used to re-validate a REPAIR proposal."""
 
@@ -383,6 +420,24 @@ class RepairProposalContext(BaseModel):
     explicit_affected_activity_ids: list[str] = Field(default_factory=list)
     resolved_affected_activity_ids: list[str] = Field(default_factory=list)
     allow_move_others: bool = False
+    authorized_substitutions: list[InstructorSubstitution] = Field(default_factory=list)
+    strategy: Literal[
+        "SUBSTITUTE_INSTRUCTOR", "RESCHEDULE_AFFECTED", "RESCHEDULE_WITH_DISPLACEMENT"
+    ] = "RESCHEDULE_AFFECTED"
+
+    @model_validator(mode="after")
+    def _validate_one_substitution_per_activity(self) -> "RepairProposalContext":
+        """Two substitutions for one activity would make the authorized change ambiguous."""
+        seen: set[str] = set()
+        for substitution in self.authorized_substitutions:
+            if substitution.activity_id in seen:
+                raise ValueError(
+                    f"Two substitutions are authorized for activity "
+                    f"'{substitution.activity_id}'; only one lead instructor change per "
+                    "activity is possible."
+                )
+            seen.add(substitution.activity_id)
+        return self
 
 
 class ActivityTimeRequirement(BaseModel):

@@ -6,7 +6,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from zeroclash.domain.disruption import detect_affected_activity_ids
+from zeroclash.domain.disruption import (
+    detect_affected_activity_ids,
+    expand_windows,
+    parse_extra_unavailability,
+)
 from zeroclash.domain.exceptions import (
     EntityNotFoundError,
     ScheduleValidationError,
@@ -16,10 +20,12 @@ from zeroclash.domain.models import (
     SLOTS_PER_DAY,
     Activity,
     CatalogAdditions,
+    DayOfWeek,
     EntityUnavailability,
     GenerationProposalContext,
     Group,
     InstitutionProfile,
+    InstructorSubstitution,
     OperationType,
     Person,
     ProposalStatus,
@@ -69,6 +75,30 @@ _ROOM_RESOURCE_TYPES: frozenset[ResourceType] = frozenset(
         ResourceType.SEMINAR_ROOM,
     }
 )
+
+
+class RecoveryPlan(BaseModel):
+    """The validated recovery options available for one disruption.
+
+    Every proposal in `alternatives` was produced by a real OR-Tools solve and passed
+    the independent deterministic validator. `rejected_strategies` records, in plain
+    words, why each strategy that was tried did not yield an option, so an empty plan
+    still explains itself rather than looking like a silent failure.
+    """
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    reason: str
+    base_revision: int
+    affected_activity_ids: list[str] = Field(default_factory=list)
+    alternatives: list[ScheduleProposal] = Field(default_factory=list)
+    rejected_strategies: list[str] = Field(default_factory=list)
+    summary: str
+
+    @property
+    def has_options(self) -> bool:
+        """Return True when at least one solved, validated recovery option exists."""
+        return bool(self.alternatives)
 
 
 class WorkspaceSetupResult(BaseModel):
@@ -1362,6 +1392,344 @@ class SchedulerService:
         )
         return self.repository.save_proposal(proposal)
 
+    def _eligible_substitutes(
+        self,
+        state: ScheduleState,
+        activity: Activity,
+        *,
+        unavailable_person_ids: set[str],
+        blocked_person_slots: dict[str, set[tuple[DayOfWeek, int]]],
+    ) -> list[str]:
+        """Return instructors explicitly authorized to lead `activity` and free to do it.
+
+        Eligibility comes from exactly one place: the `instructor_ids` pool of the
+        activity's own subject requirement, which an administrator filled in. An activity
+        with no subject requirement has no authorized substitutes, and this returns an
+        empty list rather than guessing from role or availability.
+        """
+        if activity.subject_requirement_id is None:
+            return []
+        requirement = next(
+            (
+                req
+                for req in state.subject_requirements
+                if req.id == activity.subject_requirement_id
+            ),
+            None,
+        )
+        if requirement is None:
+            return []
+
+        assignment = next(
+            (a for a in state.assignments if a.activity_id == activity.id), None
+        )
+        if assignment is None:
+            return []
+        occupied_slots = {
+            (assignment.day, slot)
+            for slot in range(assignment.start_slot, assignment.end_slot)
+        }
+
+        people_by_id = {person.id: person for person in state.people}
+        busy: dict[str, set[tuple[DayOfWeek, int]]] = {}
+        for other in state.activities:
+            if other.id == activity.id:
+                continue
+            other_assignment = next(
+                (a for a in state.assignments if a.activity_id == other.id), None
+            )
+            if other_assignment is None:
+                continue
+            other_slots = {
+                (other_assignment.day, slot)
+                for slot in range(other_assignment.start_slot, other_assignment.end_slot)
+            }
+            for instructor_id in activity_instructor_ids(other):
+                busy.setdefault(instructor_id, set()).update(other_slots)
+
+        eligible: list[str] = []
+        for candidate_id in requirement.instructor_ids:
+            if candidate_id == activity.person_id:
+                continue
+            if candidate_id in unavailable_person_ids:
+                continue
+            if candidate_id in activity.co_person_ids:
+                continue
+            person = people_by_id.get(candidate_id)
+            if person is None:
+                continue
+            available = expand_windows(person.availability) - blocked_person_slots.get(
+                candidate_id, set()
+            )
+            if not occupied_slots.issubset(available):
+                continue
+            if occupied_slots & busy.get(candidate_id, set()):
+                continue
+            eligible.append(candidate_id)
+        return eligible
+
+    def _propose_substitution_recovery(
+        self,
+        request: RepairScheduleRequest,
+        active_state: ScheduleState,
+        resolved_affected: set[str],
+    ) -> ScheduleProposal | None:
+        """Propose keeping every class at its time and swapping in authorized substitutes.
+
+        Returns None when this strategy does not apply at all (no authorized, free
+        substitute exists for every affected class). A returned proposal has been solved
+        by OR-Tools and has passed independent validation, or it is not returned.
+        """
+        blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
+            request
+        )
+        unavailable_person_ids = {
+            entry.entity_id for entry in request.unavailable_people
+        }
+
+        substitutions: list[InstructorSubstitution] = []
+        activities_by_id = {a.id: a for a in active_state.activities}
+        for activity_id in sorted(resolved_affected):
+            activity = activities_by_id.get(activity_id)
+            if activity is None:
+                return None
+            eligible = self._eligible_substitutes(
+                active_state,
+                activity,
+                unavailable_person_ids=unavailable_person_ids,
+                blocked_person_slots=blocked_people,
+            )
+            if not eligible:
+                return None
+            assert activity.subject_requirement_id is not None
+            substitutions.append(
+                InstructorSubstitution(
+                    activity_id=activity.id,
+                    from_person_id=activity.person_id,
+                    to_person_id=eligible[0],
+                    subject_requirement_id=activity.subject_requirement_id,
+                )
+            )
+
+        substitution_by_activity = {s.activity_id: s for s in substitutions}
+        substituted_activities = [
+            (
+                activity.model_copy(
+                    update={"person_id": substitution_by_activity[activity.id].to_person_id}
+                )
+                if activity.id in substitution_by_activity
+                else activity.model_copy(deep=True)
+            )
+            for activity in active_state.activities
+        ]
+        working_state = active_state.model_copy(
+            deep=True, update={"activities": substituted_activities}
+        )
+
+        baseline_map = {a.activity_id: a for a in active_state.assignments}
+        locked_ids = {
+            a.id for a in active_state.activities if a.id not in resolved_affected
+        }
+        solver_result = self.solver_fn(
+            working_state.model_copy(deep=True),
+            operation=OperationType.REPAIR,
+            locked_activity_ids=locked_ids,
+            affected_activity_ids=resolved_affected,
+            allow_move_others=False,
+            extra_unavailability=request,
+            baseline_assignments=baseline_map,
+            timeout_seconds=self.solver_timeout_seconds,
+        )
+        if solver_result.status not in (
+            SolverOutcomeStatus.OPTIMAL,
+            SolverOutcomeStatus.FEASIBLE,
+        ):
+            return None
+
+        candidate_state = working_state.model_copy(
+            deep=True, update={"assignments": solver_result.assignments}
+        )
+        validation = self.validator_fn(
+            baseline_state=active_state,
+            candidate_state=candidate_state,
+            operation=OperationType.REPAIR,
+            allow_move_others=False,
+            affected_activity_ids=resolved_affected,
+            extra_unavailability=request,
+            authorized_substitutions=substitutions,
+        )
+        if not validation.passed or validation.errors:
+            return None
+
+        diff_report = compute_schedule_diff(
+            active_state, candidate_state, affected_activity_ids=resolved_affected
+        )
+        if diff_report.moved_unaffected_count > 0:
+            return None
+
+        people_by_id = {person.id: person for person in active_state.people}
+        swap_text = ", ".join(
+            f"{people_by_id[s.from_person_id].name} -> {people_by_id[s.to_person_id].name}"
+            f" for '{activities_by_id[s.activity_id].title}'"
+            for s in substitutions
+            if s.from_person_id in people_by_id and s.to_person_id in people_by_id
+        )
+        repair_context = RepairProposalContext(
+            reason=request.reason,
+            unavailable_people=list(request.unavailable_people),
+            unavailable_resources=list(request.unavailable_resources),
+            unavailable_groups=list(request.unavailable_groups),
+            explicit_affected_activity_ids=list(request.affected_activity_ids),
+            resolved_affected_activity_ids=sorted(resolved_affected),
+            allow_move_others=False,
+            authorized_substitutions=substitutions,
+            strategy="SUBSTITUTE_INSTRUCTOR",
+        )
+        summary = (
+            f"Recovery for '{request.reason}' by authorized substitute instructor: "
+            f"{swap_text}. {len(diff_report.moved_affected_activity_ids)} class(es) "
+            f"moved in time, 0 unaffected class(es) touched."
+        )
+        proposal = ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=OperationType.REPAIR,
+            summary=summary,
+            proposed_state=candidate_state,
+            diffs=diff_report.items,
+            moved_activity_ids=diff_report.moved_activity_ids,
+            affected_activity_ids=sorted(resolved_affected),
+            repair_context=repair_context,
+            solver_status=solver_result.status.value,
+            solver_message=solver_result.message,
+            solve_time_ms=solver_result.solve_time_ms,
+            validation_passed=True,
+            validation_errors=[],
+            validated_state_hash=compute_schedule_state_fingerprint(candidate_state),
+            validated_context_hash=compute_repair_context_fingerprint(repair_context),
+            status=ProposalStatus.PENDING,
+        )
+        return self.repository.save_proposal(proposal)
+
+    def propose_recovery_alternatives(
+        self,
+        request: RepairScheduleRequest,
+        max_alternatives: int = 3,
+    ) -> RecoveryPlan:
+        """Produce up to `max_alternatives` genuinely solved, validated recovery options.
+
+        Strategies are tried in order of least disruption:
+
+        1. SUBSTITUTE_INSTRUCTOR - every affected class keeps its slot and gets an
+           authorized substitute from its subject requirement's instructor pool.
+        2. RESCHEDULE_AFFECTED - the affected classes move in time; nothing else moves.
+        3. RESCHEDULE_WITH_DISPLACEMENT - other classes may move too. Offered ONLY when
+           the request itself set allow_move_others; this method never grants that
+           permission to itself.
+
+        No hard constraint is ever relaxed to produce an alternative: each option is an
+        independent OR-Tools solve of the same unmodified constraint set, and an option
+        that does not solve AND pass independent validation is not returned at all. The
+        alternatives are saved as PENDING proposals against the current revision, so
+        approving one automatically makes the others stale.
+        """
+        if not isinstance(request, RepairScheduleRequest):
+            raise ScheduleValidationError(
+                ["Recovery planning requires a valid RepairScheduleRequest object."]
+            )
+
+        active_state = self.repository.get_active_schedule()
+        self._validate_repair_request(request, active_state)
+
+        resolved_affected = detect_affected_activity_ids(active_state, request) | set(
+            request.affected_activity_ids
+        )
+        if not resolved_affected:
+            return RecoveryPlan(
+                reason=request.reason,
+                base_revision=active_state.revision_number,
+                affected_activity_ids=[],
+                alternatives=[],
+                rejected_strategies=[],
+                summary=(
+                    f"No class is affected by '{request.reason}', so no recovery is "
+                    "needed."
+                ),
+            )
+
+        alternatives: list[ScheduleProposal] = []
+        rejected: list[str] = []
+
+        substitution = self._propose_substitution_recovery(
+            request, active_state, resolved_affected
+        )
+        if substitution is not None:
+            alternatives.append(substitution)
+        else:
+            rejected.append(
+                "SUBSTITUTE_INSTRUCTOR: no authorized, simultaneously free replacement "
+                "instructor exists for every affected class."
+            )
+
+        if len(alternatives) < max_alternatives:
+            reschedule = self.propose_repair(
+                request.model_copy(update={"allow_move_others": False})
+            )
+            if reschedule.validation_passed and reschedule.status == ProposalStatus.PENDING:
+                alternatives.append(reschedule)
+            else:
+                rejected.append(
+                    "RESCHEDULE_AFFECTED: "
+                    + (
+                        "; ".join(reschedule.validation_errors)
+                        or reschedule.solver_message
+                        or "no valid placement found without moving other classes."
+                    )
+                )
+
+        if request.allow_move_others and len(alternatives) < max_alternatives:
+            displaced = self.propose_repair(
+                request.model_copy(update={"allow_move_others": True})
+            )
+            if displaced.validation_passed and displaced.status == ProposalStatus.PENDING:
+                alternatives.append(displaced)
+            else:
+                rejected.append(
+                    "RESCHEDULE_WITH_DISPLACEMENT: "
+                    + (
+                        "; ".join(displaced.validation_errors)
+                        or displaced.solver_message
+                        or "no valid placement found even when other classes may move."
+                    )
+                )
+        elif not request.allow_move_others:
+            rejected.append(
+                "RESCHEDULE_WITH_DISPLACEMENT: not attempted because the request did not "
+                "authorize moving unaffected classes (allow_move_others=False)."
+            )
+
+        alternatives = alternatives[:max_alternatives]
+        if alternatives:
+            summary = (
+                f"{len(alternatives)} solved and independently validated recovery "
+                f"option(s) for '{request.reason}' affecting "
+                f"{len(resolved_affected)} class(es)."
+            )
+        else:
+            summary = (
+                f"No valid recovery exists for '{request.reason}' affecting "
+                f"{len(resolved_affected)} class(es) without relaxing a hard constraint. "
+                "ZeroClash will not present an unsolved or unvalidated timetable."
+            )
+
+        return RecoveryPlan(
+            reason=request.reason,
+            base_revision=active_state.revision_number,
+            affected_activity_ids=sorted(resolved_affected),
+            alternatives=alternatives,
+            rejected_strategies=rejected,
+            summary=summary,
+        )
+
     def _report_missing_generation_inputs(
         self,
         active_state: ScheduleState,
@@ -1985,6 +2353,7 @@ class SchedulerService:
                 allow_move_others=ctx.allow_move_others,
                 affected_activity_ids=expected_affected,
                 extra_unavailability=reconstructed_request,
+                authorized_substitutions=list(ctx.authorized_substitutions),
             )
             if not live_validation.passed or live_validation.errors:
                 raise ScheduleValidationError(

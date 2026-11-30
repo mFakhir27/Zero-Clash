@@ -24,6 +24,7 @@ from zeroclash.domain.models import (
     DayOfWeek,
     Group,
     InstitutionProfile,
+    InstructorSubstitution,
     OperationType,
     Person,
     Resource,
@@ -71,6 +72,8 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "no_unauthorized_resource_additions",
     "subject_requirements_preserved",
     "subject_requirement_references_valid",
+    "repair_substitutions_limited_to_affected_activities",
+    "repair_substitutions_authorized_by_subject_requirement",
     "explicit_required_day_slot_constraints_respected",
     "generation_activity_catalog_preserved",
     "generation_all_required_activities_scheduled_exactly_once",
@@ -648,6 +651,99 @@ def _check_required_placement(
         )
 
 
+def _check_repair_substitutions(
+    baseline_state: ScheduleState,
+    base_activities: Mapping[str, Activity],
+    affected_ids: set[str],
+    substitutions: list[InstructorSubstitution],
+    errors: list[str],
+) -> dict[str, InstructorSubstitution]:
+    """Independently re-derive whether each claimed instructor substitution is authorized.
+
+    `repair_substitutions_limited_to_affected_activities` - a repair may only change the
+    lead instructor of an activity the disruption actually hit. Substituting anyone
+    else's class is a silent edit to an unrelated course.
+
+    `repair_substitutions_authorized_by_subject_requirement` - the replacement must
+    appear in the `instructor_ids` pool of THAT activity's own subject requirement.
+    Eligibility is never inferred from a role, a name, or availability: an activity with
+    no subject requirement has no authorized substitutes at all.
+
+    Returns the substitutions that passed, keyed by activity ID, so the definition
+    preservation check can permit exactly those person_id changes and nothing else.
+    """
+    requirements_by_id = {req.id: req for req in baseline_state.subject_requirements}
+    authorized: dict[str, InstructorSubstitution] = {}
+
+    out_of_scope = sorted(
+        substitution.activity_id
+        for substitution in substitutions
+        if substitution.activity_id not in affected_ids
+    )
+    if out_of_scope:
+        errors.append(
+            f"REPAIR claims instructor substitutions for activity(s) {out_of_scope} that "
+            "the reported disruption did not affect; a repair may not reassign an "
+            "unrelated class."
+        )
+
+    for substitution in substitutions:
+        base_activity = base_activities.get(substitution.activity_id)
+        if base_activity is None:
+            errors.append(
+                f"REPAIR claims a substitution for unknown activity "
+                f"'{substitution.activity_id}'."
+            )
+            continue
+        if base_activity.person_id != substitution.from_person_id:
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' claims to replace "
+                f"'{substitution.from_person_id}', but that class is led by "
+                f"'{base_activity.person_id}'."
+            )
+            continue
+        if base_activity.subject_requirement_id is None:
+            errors.append(
+                f"Activity '{substitution.activity_id}' ({base_activity.title}) has no "
+                "subject requirement, so no instructor is explicitly authorized to lead "
+                "it and no replacement can be approved. Record the subject's authorized "
+                "instructors first."
+            )
+            continue
+        if base_activity.subject_requirement_id != substitution.subject_requirement_id:
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' cites subject requirement "
+                f"'{substitution.subject_requirement_id}', but that class belongs to "
+                f"'{base_activity.subject_requirement_id}'."
+            )
+            continue
+        requirement = requirements_by_id.get(substitution.subject_requirement_id)
+        if requirement is None:
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' cites subject requirement "
+                f"'{substitution.subject_requirement_id}', which does not exist."
+            )
+            continue
+        if substitution.to_person_id not in requirement.instructor_ids:
+            errors.append(
+                f"'{substitution.to_person_id}' is not an authorized instructor for "
+                f"'{requirement.subject}' (subject requirement "
+                f"'{requirement.id}' authorizes {sorted(requirement.instructor_ids)}), so "
+                "they may not take over this class."
+            )
+            continue
+        if substitution.to_person_id in base_activity.co_person_ids:
+            errors.append(
+                f"'{substitution.to_person_id}' already co-teaches "
+                f"'{substitution.activity_id}', so they cannot also become its lead "
+                "instructor."
+            )
+            continue
+        authorized[substitution.activity_id] = substitution
+
+    return authorized
+
+
 def _check_preservation_policy(
     baseline_state: ScheduleState,
     candidate_state: ScheduleState,
@@ -664,6 +760,7 @@ def _check_preservation_policy(
     locked_activity_ids: set[str] | None = None,
     required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
     required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
+    authorized_substitutions: list[InstructorSubstitution] | None = None,
 ) -> None:
     """Verify operation-specific preservation and permission rules."""
     base_activities = {a.id: a for a in baseline_state.activities}
@@ -947,12 +1044,32 @@ def _check_preservation_policy(
         if missing:
             errors.append(f"REPAIR removed existing activities: {sorted(missing)}.")
 
+        approved_substitutions = _check_repair_substitutions(
+            baseline_state=baseline_state,
+            base_activities=base_activities,
+            affected_ids=affected_ids,
+            substitutions=list(authorized_substitutions or []),
+            errors=errors,
+        )
+
         for act_id, base_act in base_activities.items():
             cand_act = cand_activities.get(act_id)
             if cand_act is not None and cand_act.model_dump() != base_act.model_dump():
-                errors.append(
-                    f"REPAIR altered definition of activity '{act_id}' ({base_act.title})."
+                # The ONLY definition change a repair may make is a lead-instructor
+                # swap that `_check_repair_substitutions` has independently authorized.
+                substitution = approved_substitutions.get(act_id)
+                expected_dump = (
+                    base_act.model_copy(
+                        update={"person_id": substitution.to_person_id}
+                    ).model_dump()
+                    if substitution is not None
+                    else None
                 )
+                if expected_dump is None or cand_act.model_dump() != expected_dump:
+                    errors.append(
+                        f"REPAIR altered definition of activity '{act_id}' "
+                        f"({base_act.title})."
+                    )
 
             if not allow_move_others and act_id not in affected_ids:
                 base_assign = base_assignments.get(act_id)
@@ -980,12 +1097,19 @@ def validate_schedule(
     required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
     required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
     catalog_additions: CatalogAdditions | None = None,
+    authorized_substitutions: list[InstructorSubstitution] | None = None,
 ) -> ValidationResult:
     """Independently verify all hard scheduling constraints and operation policies.
 
     `catalog_additions`, when given, is the exact set of new people and student groups
     this proposal is authorized to introduce. Anything else appearing in, missing from,
     or edited in the candidate's catalog is an error.
+
+    `authorized_substitutions`, when given, is the exact set of lead-instructor swaps a
+    REPAIR is authorized to make. Each one is re-derived against the activity's own
+    subject requirement here, so an unauthorized replacement is rejected even if the
+    proposal claims it was approved. With no substitutions the previous rule stands
+    unchanged: a repair may not alter any activity definition.
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -1356,6 +1480,7 @@ def validate_schedule(
         ),
         required_days_by_activity=required_days_by_activity,
         required_start_slots_by_activity=required_start_slots_by_activity,
+        authorized_substitutions=authorized_substitutions,
         errors=errors,
         warnings=warnings,
     )
