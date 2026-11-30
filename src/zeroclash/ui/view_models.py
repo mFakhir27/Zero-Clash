@@ -944,13 +944,25 @@ def export_printable_timetable_html(state: ScheduleState) -> str:
 </style>
 </head>
 <body>
-  <h1>{esc(INSTITUTION_NAME)} — {esc(DEPARTMENT_NAME)}</h1>
+  <h1>{esc(_export_heading(state))}</h1>
   <div class="sub">Revision #{state.revision_number} · Timezone: {esc(state.timezone)} · Updated: {esc(updated_str)} · Scheduled: {len(state.assignments)}/{len(state.activities)}</div>
   <table><tr>{"".join(col_html_parts)}</tr></table>
   {unscheduled_section}
 </body>
 </html>
 """
+
+
+def is_demo_workspace(state: ScheduleState) -> bool:
+    """Return True for the shipped CS department demonstration workspace."""
+    return not state.subject_requirements and state.profile == InstitutionProfile()
+
+
+def _export_heading(state: ScheduleState) -> str:
+    """Return the printable heading for the active institution."""
+    if is_demo_workspace(state):
+        return f"{INSTITUTION_NAME} — {DEPARTMENT_NAME}"
+    return state.profile.name
 
 
 def build_slot_options() -> list[tuple[int, str]]:

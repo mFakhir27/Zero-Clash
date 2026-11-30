@@ -336,6 +336,10 @@ class LocalJsonRepository(ScheduleRepository):
             existing_history: list[ChangeHistoryEntry] = []
             if self._has_stored_document():
                 existing_doc = self._read_store()
+                # Loading the demo over a different institution must stay recoverable.
+                active = existing_doc.active_schedule
+                if active.subject_requirements or active.profile != seed_state.profile:
+                    self._backup_store_unlocked()
                 existing_history = list(existing_doc.history)
                 for prop_id, prop in existing_doc.proposals.items():
                     if prop.status == ProposalStatus.PENDING:

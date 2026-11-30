@@ -215,11 +215,15 @@ class ZeroClashAgentRuntime:
         effective_mode: AgentExecutionMode = (
             execution_mode if execution_mode is not None else self.execution_mode
         )
+        try:
+            current_timezone = self.tool_executor.scheduler_service.repository.get_active_schedule().timezone
+        except Exception:
+            current_timezone = self._timezone
         turn_system_instruction = (
             self.system_instruction
-            if effective_mode == self.execution_mode
+            if effective_mode == self.execution_mode and current_timezone == self._timezone
             else build_system_instruction(
-                timezone=self._timezone,
+                timezone=current_timezone,
                 execution_mode=effective_mode,
             )
         )
