@@ -6,6 +6,7 @@ Completely independent of Streamlit, Gemini, and Firestore.
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -56,12 +57,20 @@ WEIGHT_PREFERRED_PRIMARY_RESOURCE = 12
 WEIGHT_PREFERRED_ADDITIONAL_RESOURCE = 12
 WEIGHT_TARGET_STABILITY = 1
 
+# Stage 2 penalties for repeated weekly sessions of one subject for one group, applied per
+# pair of sessions. The same-day penalty outweighs the largest day-dependent preference
+# bonus (activity day + instructor day + instructor window = 21), so a shared preferred
+# day does not pile every session onto it.
+PENALTY_REPEAT_SAME_DAY = 25
+PENALTY_REPEAT_BACK_TO_BACK = 15
+
 
 @dataclass
 class _ActivityVars:
     activity: Activity
     day_var: cp_model.IntVar
     start_var: cp_model.IntVar
+    week_start_var: cp_model.IntVar
     primary_bools: dict[str, cp_model.IntVar]
     additional_bools: list[dict[str, cp_model.IntVar]]
     valid_day_start_pairs: list[tuple[int, int]]
@@ -75,6 +84,7 @@ class _BuiltModel:
     moved_vars: dict[str, cp_model.IntVar]
     time_pref_vars: dict[str, cp_model.IntVar]
     resource_pref_terms: list[cp_model.IntVar]
+    repeat_penalty_terms: list[cp_model.LinearExpr]
     target_stability_term: cp_model.IntVar | None = None
 
 
@@ -357,6 +367,45 @@ def _build_unchanged_var(
     return unchanged
 
 
+def _build_repeat_session_penalties(
+    model: cp_model.CpModel,
+    activity_vars: Mapping[str, _ActivityVars],
+) -> list[cp_model.LinearExpr]:
+    """Create SOFT penalty terms for clustered sessions of the same subject and group.
+
+    Sessions are matched by (group_id, subject_requirement_id), never by title; an
+    activity without a subject requirement is never matched. Penalizing every same-day
+    pair spreads sessions as evenly as the hard constraints allow.
+
+    Each indicator is only forced to 1 when its condition holds. That is sufficient
+    because the objective penalizes it, and it adds no hard constraint on placement.
+    """
+    sessions_by_subject: dict[tuple[str, str], list[_ActivityVars]] = defaultdict(list)
+    for avars in activity_vars.values():
+        requirement_id = avars.activity.subject_requirement_id
+        if requirement_id is not None:
+            sessions_by_subject[(avars.activity.group_id, requirement_id)].append(avars)
+
+    terms: list[cp_model.LinearExpr] = []
+    for sessions in sessions_by_subject.values():
+        for first, second in combinations(sessions, 2):
+            pair = f"{first.activity.id}_{second.activity.id}"
+
+            same_day = model.NewBoolVar(f"repeat_same_day_{pair}")
+            model.Add(first.day_var != second.day_var).OnlyEnforceIf(same_day.Not())
+            terms.append(same_day * PENALTY_REPEAT_SAME_DAY)
+
+            # SLOT_STRIDE leaves a gap between days, so equality implies the same day.
+            back_to_back = model.NewBoolVar(f"repeat_adjacent_{pair}")
+            for earlier, later in ((first, second), (second, first)):
+                model.Add(
+                    earlier.week_start_var + earlier.activity.duration_slots
+                    != later.week_start_var
+                ).OnlyEnforceIf(back_to_back.Not())
+            terms.append(back_to_back * PENALTY_REPEAT_BACK_TO_BACK)
+    return terms
+
+
 def _build_cp_model(
     state: ScheduleState,
     people_by_id: Mapping[str, Person],
@@ -589,6 +638,7 @@ def _build_cp_model(
             activity=activity,
             day_var=day_var,
             start_var=start_var,
+            week_start_var=week_start,
             primary_bools=primary_bools,
             additional_bools=additional_bools,
             valid_day_start_pairs=valid_pairs,
@@ -679,6 +729,7 @@ def _build_cp_model(
             moved_vars=moved_vars,
             time_pref_vars=time_pref_vars,
             resource_pref_terms=resource_pref_terms,
+            repeat_penalty_terms=_build_repeat_session_penalties(model, activity_vars),
             target_stability_term=target_stability_term,
         ),
         None,
@@ -968,6 +1019,7 @@ def solve_schedule(
     pref_expr = sum(built2.time_pref_vars.values()) + sum(built2.resource_pref_terms)
     if built2.target_stability_term is not None:
         pref_expr = pref_expr + built2.target_stability_term * WEIGHT_TARGET_STABILITY
+    pref_expr = pref_expr - sum(built2.repeat_penalty_terms)
     if stage1_status == SolverOutcomeStatus.FEASIBLE and built2.moved_vars:
         built2.model.Maximize(pref_expr - 1000 * sum(built2.moved_vars.values()))
     else:
