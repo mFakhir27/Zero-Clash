@@ -4,7 +4,13 @@ from collections.abc import Callable
 import re
 from uuid import uuid4
 
-from zeroclash.domain.disruption import detect_affected_activity_ids
+from pydantic import BaseModel, ConfigDict, Field
+
+from zeroclash.domain.disruption import (
+    detect_affected_activity_ids,
+    expand_windows,
+    parse_extra_unavailability,
+)
 from zeroclash.domain.exceptions import (
     EntityNotFoundError,
     ScheduleValidationError,
@@ -14,40 +20,137 @@ from zeroclash.domain.models import (
     SLOTS_PER_DAY,
     Activity,
     CatalogAdditions,
+    DayOfWeek,
     EntityUnavailability,
     GenerationProposalContext,
     Group,
+    InstitutionProfile,
+    InstructorSubstitution,
     OperationType,
     Person,
     ProposalStatus,
     RepairProposalContext,
+    Resource,
+    ResourceType,
     ScheduleProposal,
     ScheduleState,
+    SubjectRequirement,
     TimeWindow,
     activity_instructor_ids,
     compute_catalog_additions_fingerprint,
     compute_generation_context_fingerprint,
     compute_repair_context_fingerprint,
     compute_schedule_state_fingerprint,
+    expand_subject_requirements,
     institution_default_operating_windows,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
     resolve_updated_preferences,
+    slot_to_clock,
     verify_sha256_fingerprint,
+    weekly_teaching_load,
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
+    CreateInstitutionWorkspaceRequest,
     DraftGroupRequest,
     DraftPersonRequest,
     GenerateTimetableRequest,
     RepairScheduleRequest,
     UpdateActivityRequest,
+    WorkspaceResourceRequest,
 )
 from zeroclash.repository.base import ScheduleRepository
 from zeroclash.services.diff import compute_schedule_diff
 from zeroclash.solver.engine import solve_schedule
 from zeroclash.solver.status import SolverOutcomeStatus, SolverResult, describe_solver_status
-from zeroclash.validator.deterministic import ValidationResult, validate_schedule
+from zeroclash.validator.deterministic import (
+    ValidationResult,
+    validate_schedule,
+    validate_workspace_catalog,
+)
+
+_ROOM_RESOURCE_TYPES: frozenset[ResourceType] = frozenset(
+    {
+        ResourceType.LECTURE_HALL,
+        ResourceType.COMPUTER_LAB,
+        ResourceType.SEMINAR_ROOM,
+    }
+)
+
+
+class TeacherChange(BaseModel):
+    """One teacher change in a proposal, and why it may or may not be automatic."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str
+    activity_id: str
+    activity_title: str
+    from_person_id: str | None = None
+    from_person_name: str | None = None
+    to_person_id: str | None = None
+    to_person_name: str | None = None
+    affected_activity_ids: list[str] = Field(default_factory=list)
+    approval_reasons: list[str] = Field(default_factory=list)
+
+    @property
+    def automatic_allowed(self) -> bool:
+        """Return True only when nothing requires an administrator."""
+        return not self.approval_reasons
+
+
+class RecoveryPlan(BaseModel):
+    """The validated recovery options available for one disruption.
+
+    Every proposal in `alternatives` was produced by a real OR-Tools solve and passed
+    the independent deterministic validator. `rejected_strategies` records, in plain
+    words, why each strategy that was tried did not yield an option, so an empty plan
+    still explains itself rather than looking like a silent failure.
+    """
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    reason: str
+    base_revision: int
+    affected_activity_ids: list[str] = Field(default_factory=list)
+    alternatives: list[ScheduleProposal] = Field(default_factory=list)
+    rejected_strategies: list[str] = Field(default_factory=list)
+    summary: str
+
+    @property
+    def has_options(self) -> bool:
+        """Return True when at least one solved, validated recovery option exists."""
+        return bool(self.alternatives)
+
+
+class WorkspaceSetupResult(BaseModel):
+    """Outcome of creating one institution workspace.
+
+    `timetable_generated` is deliberately absent: creating a workspace writes the
+    academic catalog and the UNSCHEDULED activity set only. The timetable itself still
+    has to be produced by OR-Tools and pass independent validation, so this result can
+    never be mistaken for a finished timetable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    institution_name: str
+    institution_type: str
+    revision_number: int
+    replaced_existing: bool
+    backup_path: str | None = None
+    people_created: int
+    groups_created: int
+    resources_created: int
+    subject_requirements_created: int
+    activities_created: int
+    total_weekly_slots_required: int
+    schedulable_slots_per_week: int
+    warnings: list[str] = Field(default_factory=list)
+    summary: str
+
+AUTONOMOUS_ACTOR = "autonomous_agent"
 
 _APPROVABLE_SOLVER_STATUSES = frozenset(
     {SolverOutcomeStatus.OPTIMAL.value, SolverOutcomeStatus.FEASIBLE.value}
@@ -177,25 +280,31 @@ class SchedulerService:
         name: str,
         availability: list[TimeWindow],
         use_institution_default: bool,
+        profile: InstitutionProfile | None = None,
+        opt_in_field: str = "use_institution_default_availability",
     ) -> list[TimeWindow]:
         """Resolve a draft entity's availability without ever inventing one.
 
         Availability comes from exactly two places: explicit windows in the request, or
-        an explicit opt-in to the institution's configured operating window. Silence is
-        never treated as consent -- it raises a focused question instead, because a
+        an explicit opt-in to the institution's own configured operating window. Silence
+        is never treated as consent -- it raises a focused question instead, because a
         guessed availability window would silently decide when real people must work.
+
+        The institution default is derived from `profile` (the institution being created
+        or the active one), never from a hardcoded week.
         """
         if availability:
             return [window.model_copy(deep=True) for window in availability]
+        effective_profile = profile or InstitutionProfile()
         if use_institution_default:
-            return institution_default_operating_windows()
+            return institution_default_operating_windows(effective_profile)
         raise ScheduleValidationError(
             [
                 f"New {kind} '{name}' (client_ref='{client_ref}') has no availability windows, "
                 f"and ZeroClash never invents availability. Please either provide explicit "
-                f"availability windows for '{client_ref}', or confirm the institution's standard "
-                "operating window (Mon-Fri 08:00-18:00, excluding the Friday 13:00-14:30 Jummah "
-                "break) by setting use_institution_default_availability=true for that draft."
+                f"availability windows for '{client_ref}', or confirm the institution's "
+                f"configured operating window ({effective_profile.describe()}) by setting "
+                f"{opt_in_field}=true for that draft."
             ]
         )
 
@@ -514,6 +623,261 @@ class SchedulerService:
         for act_id in request.affected_activity_ids:
             if act_id not in activities_by_id:
                 raise EntityNotFoundError("activity", act_id)
+
+    def _resolve_workspace_resource_hours(
+        self,
+        draft: WorkspaceResourceRequest,
+        profile: InstitutionProfile,
+    ) -> list[TimeWindow]:
+        """Resolve a new room's operating hours without ever inventing them."""
+        if draft.operating_hours:
+            return [window.model_copy(deep=True) for window in draft.operating_hours]
+        if draft.use_institution_default_operating_hours:
+            return institution_default_operating_windows(profile)
+        raise ScheduleValidationError(
+            [
+                f"New room '{draft.name}' (client_ref='{draft.client_ref}') has no operating "
+                "hours, and ZeroClash never invents them. Either provide explicit operating "
+                f"hours, or confirm the institution's configured operating window "
+                f"({profile.describe()}) by setting "
+                "use_institution_default_operating_hours=true for that room."
+            ]
+        )
+
+    def create_institution_workspace(
+        self,
+        request: CreateInstitutionWorkspaceRequest,
+        actor: str = "human",
+    ) -> WorkspaceSetupResult:
+        """Create the academic workspace of one college or university, atomically.
+
+        This writes the institution profile, the academic catalog (instructors,
+        sections, rooms), the weekly teaching requirements, and the UNSCHEDULED activity
+        set expanded from them. It writes no assignments: the timetable is produced
+        afterwards by `generate_full_timetable`, which runs OR-Tools and independent
+        validation exactly as it always has.
+
+        Safety properties:
+
+        * An existing workspace holding academic data is never replaced unless the
+          request sets `confirm_replace_existing`, and the refusal names what would be
+          lost.
+        * The previous record is backed up to a timestamped JSON file before any write.
+        * The whole catalog is validated by the independent deterministic validator
+          BEFORE anything is persisted; on any error nothing is written at all.
+        * Python generates every persistent ID. The caller supplies only request-scoped
+          `client_ref`s, so the model never mints a database identifier.
+        """
+        if not isinstance(request, CreateInstitutionWorkspaceRequest):
+            raise ScheduleValidationError(
+                ["Workspace creation requires a valid CreateInstitutionWorkspaceRequest."]
+            )
+
+        profile = request.profile.to_profile()
+        existing = self.repository.describe_existing_workspace()
+        holds_academic_data = bool(existing) and bool(
+            existing.get("people") or existing.get("groups") or existing.get("activities")
+        )
+
+        if holds_academic_data and not request.confirm_replace_existing:
+            assert existing is not None
+            raise ScheduleValidationError(
+                [
+                    "This would replace the existing workspace for "
+                    f"'{existing['institution_name']}' "
+                    f"({existing['institution_type']}, revision "
+                    f"#{existing['revision_number']}): "
+                    f"{existing['people']} instructor(s), {existing['groups']} section(s), "
+                    f"{existing['resources']} room(s), {existing['activities']} class(es), "
+                    f"and {existing['assignments']} timetable placement(s) would no longer "
+                    "be the active workspace. The previous record is backed up first, but "
+                    "ZeroClash will not overwrite an institution by accident. Confirm "
+                    "explicitly with confirm_replace_existing=true."
+                ]
+            )
+
+        taken_ids: set[str] = set()
+        warnings: list[str] = []
+
+        # --- instructors -------------------------------------------------
+        people: list[Person] = []
+        person_id_by_ref: dict[str, str] = {}
+        names_seen: dict[str, str] = {}
+        for draft in request.instructors:
+            folded = draft.name.strip().casefold()
+            if folded in names_seen:
+                raise ScheduleValidationError(
+                    [
+                        f"Two instructors in this request are both named '{draft.name}' "
+                        f"(client_ref='{names_seen[folded]}' and "
+                        f"client_ref='{draft.client_ref}'). An ambiguous name is never "
+                        "silently treated as two different people: give each a "
+                        "distinguishing name."
+                    ]
+                )
+            names_seen[folded] = draft.client_ref
+            person_id = _generate_unique_entity_id("inst", draft.name, taken_ids)
+            taken_ids.add(person_id)
+            person_id_by_ref[draft.client_ref] = person_id
+            people.append(
+                Person(
+                    id=person_id,
+                    name=draft.name,
+                    role=draft.role,
+                    max_weekly_slots=draft.max_weekly_slots,
+                    availability=self._resolve_draft_availability(
+                        kind="instructor",
+                        client_ref=draft.client_ref,
+                        name=draft.name,
+                        availability=draft.availability,
+                        use_institution_default=draft.use_institution_default_availability,
+                        profile=profile,
+                    ),
+                )
+            )
+
+        # --- sections ----------------------------------------------------
+        groups: list[Group] = []
+        group_id_by_ref: dict[str, str] = {}
+        group_names_seen: dict[str, str] = {}
+        for draft in request.groups:
+            folded = draft.name.strip().casefold()
+            if folded in group_names_seen:
+                raise ScheduleValidationError(
+                    [
+                        f"Two sections in this request are both named '{draft.name}' "
+                        f"(client_ref='{group_names_seen[folded]}' and "
+                        f"client_ref='{draft.client_ref}'). Give each section a "
+                        "distinguishing name."
+                    ]
+                )
+            group_names_seen[folded] = draft.client_ref
+            group_id = _generate_unique_entity_id("grp", draft.name, taken_ids)
+            taken_ids.add(group_id)
+            group_id_by_ref[draft.client_ref] = group_id
+            groups.append(
+                Group(
+                    id=group_id,
+                    name=draft.name,
+                    size=draft.size,
+                    availability=self._resolve_draft_availability(
+                        kind="student section",
+                        client_ref=draft.client_ref,
+                        name=draft.name,
+                        availability=draft.availability,
+                        use_institution_default=draft.use_institution_default_availability,
+                        profile=profile,
+                    ),
+                    department=draft.department,
+                    program=draft.program,
+                    academic_level=draft.academic_level,
+                    section=draft.section,
+                )
+            )
+
+        # --- rooms and equipment -----------------------------------------
+        resources: list[Resource] = []
+        for draft in request.resources:
+            prefix = "room" if draft.resource_type in _ROOM_RESOURCE_TYPES else "eq"
+            resource_id = _generate_unique_entity_id(prefix, draft.name, taken_ids)
+            taken_ids.add(resource_id)
+            resources.append(
+                Resource(
+                    id=resource_id,
+                    name=draft.name,
+                    resource_type=draft.resource_type,
+                    capacity=draft.capacity,
+                    operating_hours=self._resolve_workspace_resource_hours(draft, profile),
+                )
+            )
+
+        # --- weekly teaching requirements --------------------------------
+        requirements: list[SubjectRequirement] = []
+        for draft in request.subjects:
+            requirement_id = _generate_unique_entity_id(
+                "req", f"{draft.subject}_{draft.group_ref}", taken_ids
+            )
+            taken_ids.add(requirement_id)
+            requirements.append(
+                SubjectRequirement(
+                    id=requirement_id,
+                    subject=draft.subject,
+                    group_id=group_id_by_ref[draft.group_ref],
+                    instructor_ids=[person_id_by_ref[ref] for ref in draft.instructor_refs],
+                    co_instructor_ids=[
+                        person_id_by_ref[ref] for ref in draft.co_instructor_refs
+                    ],
+                    sessions_per_week=draft.sessions_per_week,
+                    duration_slots=draft.duration_slots or profile.default_period_slots,
+                    required_resource_type=draft.required_resource_type,
+                    additional_resource_types=list(draft.additional_resource_types),
+                    preferred_days=list(draft.preferred_days),
+                    preferred_start_slots=list(draft.preferred_start_slots),
+                    allow_automatic_substitution=draft.allow_automatic_substitution,
+                )
+            )
+
+        groups_by_id = {group.id: group for group in groups}
+        activities = expand_subject_requirements(
+            requirements,
+            groups_by_id=groups_by_id,
+            existing_activity_ids=sorted(taken_ids),
+        )
+
+        workspace_state = ScheduleState(
+            revision_number=1,
+            timezone=profile.timezone,
+            profile=profile,
+            people=people,
+            groups=groups,
+            resources=resources,
+            subject_requirements=requirements,
+            activities=activities,
+            assignments=[],
+        )
+
+        # Independent deterministic validation BEFORE anything is written.
+        catalog_check = validate_workspace_catalog(workspace_state)
+        warnings.extend(catalog_check.warnings)
+        if not catalog_check.passed:
+            raise ScheduleValidationError(catalog_check.errors)
+
+        weekly_slots_required = sum(
+            requirement.total_slots_per_week() for requirement in requirements
+        )
+        schedulable_slots = sum(
+            len(profile.open_slots_for_day(day)) for day in profile.working_days
+        )
+        summary = (
+            f"Created {profile.institution_type.value} workspace '{profile.name}': "
+            f"{len(people)} instructor(s), {len(groups)} section(s), "
+            f"{len(resources)} room(s)/resource(s), {len(requirements)} subject "
+            f"requirement(s) expanded into {len(activities)} unscheduled class(es). "
+            "No timetable placements were written."
+        )
+
+        committed, backup_path = self.repository.initialize_workspace(
+            workspace_state,
+            actor=actor,
+            summary=summary,
+        )
+
+        return WorkspaceSetupResult(
+            institution_name=profile.name,
+            institution_type=profile.institution_type.value,
+            revision_number=committed.revision_number,
+            replaced_existing=holds_academic_data,
+            backup_path=str(backup_path) if backup_path is not None else None,
+            people_created=len(committed.people),
+            groups_created=len(committed.groups),
+            resources_created=len(committed.resources),
+            subject_requirements_created=len(committed.subject_requirements),
+            activities_created=len(committed.activities),
+            total_weekly_slots_required=weekly_slots_required,
+            schedulable_slots_per_week=schedulable_slots,
+            warnings=warnings,
+            summary=summary,
+        )
 
     def propose_add(self, request: AddActivityRequest) -> ScheduleProposal:
         """Propose adding a new activity without moving, modifying, or removing existing ones.
@@ -1055,6 +1419,380 @@ class SchedulerService:
         )
         return self.repository.save_proposal(proposal)
 
+    def _eligible_substitutes(
+        self,
+        state: ScheduleState,
+        activity: Activity,
+        *,
+        unavailable_person_ids: set[str],
+        blocked_person_slots: dict[str, set[tuple[DayOfWeek, int]]],
+        planned_extra_load: dict[str, int] | None = None,
+    ) -> list[str]:
+        """Return instructors explicitly authorized to lead `activity` and free to do it.
+
+        Eligibility comes from exactly one place: the `instructor_ids` pool of the
+        activity's own subject requirement, which an administrator filled in. An activity
+        with no subject requirement has no authorized substitutes, and this returns an
+        empty list rather than guessing from role or availability.
+        """
+        if activity.subject_requirement_id is None:
+            return []
+        requirement = next(
+            (
+                req
+                for req in state.subject_requirements
+                if req.id == activity.subject_requirement_id
+            ),
+            None,
+        )
+        if requirement is None:
+            return []
+
+        assignment = next(
+            (a for a in state.assignments if a.activity_id == activity.id), None
+        )
+        if assignment is None:
+            return []
+        occupied_slots = {
+            (assignment.day, slot)
+            for slot in range(assignment.start_slot, assignment.end_slot)
+        }
+
+        people_by_id = {person.id: person for person in state.people}
+        busy: dict[str, set[tuple[DayOfWeek, int]]] = {}
+        for other in state.activities:
+            if other.id == activity.id:
+                continue
+            other_assignment = next(
+                (a for a in state.assignments if a.activity_id == other.id), None
+            )
+            if other_assignment is None:
+                continue
+            other_slots = {
+                (other_assignment.day, slot)
+                for slot in range(other_assignment.start_slot, other_assignment.end_slot)
+            }
+            for instructor_id in activity_instructor_ids(other):
+                busy.setdefault(instructor_id, set()).update(other_slots)
+
+        load = weekly_teaching_load(state.activities)
+        eligible: list[str] = []
+        for candidate_id in requirement.instructor_ids:
+            if candidate_id == activity.person_id:
+                continue
+            if candidate_id in unavailable_person_ids:
+                continue
+            if candidate_id in activity.co_person_ids:
+                continue
+            person = people_by_id.get(candidate_id)
+            if person is None:
+                continue
+            available = expand_windows(person.availability) - blocked_person_slots.get(
+                candidate_id, set()
+            )
+            if not occupied_slots.issubset(available):
+                continue
+            if occupied_slots & busy.get(candidate_id, set()):
+                continue
+            projected = (
+                load.get(candidate_id, 0)
+                + (planned_extra_load or {}).get(candidate_id, 0)
+                + activity.duration_slots
+            )
+            if person.max_weekly_slots is not None and projected > person.max_weekly_slots:
+                continue
+            eligible.append(candidate_id)
+        # Prefer replacements whose workload can actually be confirmed; otherwise keep
+        # the administrator's listed order.
+        return sorted(
+            eligible, key=lambda pid: people_by_id[pid].max_weekly_slots is None
+        )
+
+    def _propose_substitution_recovery(
+        self,
+        request: RepairScheduleRequest,
+        active_state: ScheduleState,
+        resolved_affected: set[str],
+    ) -> tuple[ScheduleProposal | None, str]:
+        """Propose swapping in authorized substitutes for absent lead instructors.
+
+        Only a lead instructor who is reported unavailable during a class is ever
+        replaced. A room closure, equipment failure, or co-instructor absence never
+        causes a teacher swap. Returns `(proposal, "")`, or `(None, reason)` when the
+        strategy does not apply or does not solve. A returned proposal has been solved
+        by OR-Tools and has passed independent validation.
+        """
+        blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
+            request
+        )
+        unavailable_person_ids = {
+            entry.entity_id for entry in request.unavailable_people
+        }
+
+        substitutions: list[InstructorSubstitution] = []
+        planned_extra_load: dict[str, int] = {}
+        activities_by_id = {a.id: a for a in active_state.activities}
+        assignments_by_id = {a.activity_id: a for a in active_state.assignments}
+        for activity_id in sorted(resolved_affected):
+            activity = activities_by_id.get(activity_id)
+            assignment = assignments_by_id.get(activity_id)
+            if activity is None or assignment is None:
+                continue
+            absent_slots = blocked_people.get(activity.person_id, set())
+            if not any(
+                (assignment.day, slot) in absent_slots
+                for slot in range(assignment.start_slot, assignment.end_slot)
+            ):
+                continue
+            eligible = self._eligible_substitutes(
+                active_state,
+                activity,
+                unavailable_person_ids=unavailable_person_ids,
+                blocked_person_slots=blocked_people,
+                planned_extra_load=planned_extra_load,
+            )
+            if not eligible:
+                return None, (
+                    "no authorized, simultaneously free replacement instructor within "
+                    f"their weekly workload limit exists for '{activity.title}'."
+                )
+            assert activity.subject_requirement_id is not None
+            planned_extra_load[eligible[0]] = (
+                planned_extra_load.get(eligible[0], 0) + activity.duration_slots
+            )
+            substitutions.append(
+                InstructorSubstitution(
+                    activity_id=activity.id,
+                    from_person_id=activity.person_id,
+                    to_person_id=eligible[0],
+                    subject_requirement_id=activity.subject_requirement_id,
+                )
+            )
+
+        if not substitutions:
+            return None, (
+                "does not apply: no affected class has an absent lead instructor."
+            )
+
+        substitution_by_activity = {s.activity_id: s for s in substitutions}
+        substituted_activities = [
+            (
+                activity.model_copy(
+                    update={"person_id": substitution_by_activity[activity.id].to_person_id}
+                )
+                if activity.id in substitution_by_activity
+                else activity.model_copy(deep=True)
+            )
+            for activity in active_state.activities
+        ]
+        working_state = active_state.model_copy(
+            deep=True, update={"activities": substituted_activities}
+        )
+
+        baseline_map = {a.activity_id: a for a in active_state.assignments}
+        locked_ids = {
+            a.id for a in active_state.activities if a.id not in resolved_affected
+        }
+        solver_result = self.solver_fn(
+            working_state.model_copy(deep=True),
+            operation=OperationType.REPAIR,
+            locked_activity_ids=locked_ids,
+            affected_activity_ids=resolved_affected,
+            allow_move_others=False,
+            extra_unavailability=request,
+            baseline_assignments=baseline_map,
+            timeout_seconds=self.solver_timeout_seconds,
+        )
+        if solver_result.status not in (
+            SolverOutcomeStatus.OPTIMAL,
+            SolverOutcomeStatus.FEASIBLE,
+        ):
+            return None, (
+                solver_result.message
+                or f"solver ended with status {solver_result.status.value}."
+            )
+
+        candidate_state = working_state.model_copy(
+            deep=True, update={"assignments": solver_result.assignments}
+        )
+        validation = self.validator_fn(
+            baseline_state=active_state,
+            candidate_state=candidate_state,
+            operation=OperationType.REPAIR,
+            allow_move_others=False,
+            affected_activity_ids=resolved_affected,
+            extra_unavailability=request,
+            authorized_substitutions=substitutions,
+        )
+        if not validation.passed or validation.errors:
+            return None, "; ".join(validation.errors) or "failed independent validation."
+
+        diff_report = compute_schedule_diff(
+            active_state, candidate_state, affected_activity_ids=resolved_affected
+        )
+        if diff_report.moved_unaffected_count > 0:
+            return None, "would have moved unaffected classes."
+
+        people_by_id = {person.id: person for person in active_state.people}
+        swap_text = ", ".join(
+            f"{people_by_id[s.from_person_id].name} -> {people_by_id[s.to_person_id].name}"
+            f" for '{activities_by_id[s.activity_id].title}'"
+            for s in substitutions
+            if s.from_person_id in people_by_id and s.to_person_id in people_by_id
+        )
+        repair_context = RepairProposalContext(
+            reason=request.reason,
+            unavailable_people=list(request.unavailable_people),
+            unavailable_resources=list(request.unavailable_resources),
+            unavailable_groups=list(request.unavailable_groups),
+            explicit_affected_activity_ids=list(request.affected_activity_ids),
+            resolved_affected_activity_ids=sorted(resolved_affected),
+            allow_move_others=False,
+            authorized_substitutions=substitutions,
+            strategy="SUBSTITUTE_INSTRUCTOR",
+        )
+        summary = (
+            f"Recovery for '{request.reason}' by authorized substitute instructor: "
+            f"{swap_text}. {len(diff_report.moved_affected_activity_ids)} class(es) "
+            f"moved in time, 0 unaffected class(es) touched."
+        )
+        proposal = ScheduleProposal(
+            base_revision=active_state.revision_number,
+            operation=OperationType.REPAIR,
+            summary=summary,
+            proposed_state=candidate_state,
+            diffs=diff_report.items,
+            moved_activity_ids=diff_report.moved_activity_ids,
+            affected_activity_ids=sorted(resolved_affected),
+            repair_context=repair_context,
+            solver_status=solver_result.status.value,
+            solver_message=solver_result.message,
+            solve_time_ms=solver_result.solve_time_ms,
+            validation_passed=True,
+            validation_errors=[],
+            validated_state_hash=compute_schedule_state_fingerprint(candidate_state),
+            validated_context_hash=compute_repair_context_fingerprint(repair_context),
+            status=ProposalStatus.PENDING,
+        )
+        return self.repository.save_proposal(proposal), ""
+
+    def propose_recovery_alternatives(
+        self,
+        request: RepairScheduleRequest,
+        max_alternatives: int = 3,
+    ) -> RecoveryPlan:
+        """Produce up to `max_alternatives` genuinely solved, validated recovery options.
+
+        Strategies are tried in order of least disruption:
+
+        1. SUBSTITUTE_INSTRUCTOR - every affected class keeps its slot and gets an
+           authorized substitute from its subject requirement's instructor pool.
+        2. RESCHEDULE_AFFECTED - the affected classes move in time; nothing else moves.
+        3. RESCHEDULE_WITH_DISPLACEMENT - other classes may move too. Offered ONLY when
+           the request itself set allow_move_others; this method never grants that
+           permission to itself.
+
+        No hard constraint is ever relaxed to produce an alternative: each option is an
+        independent OR-Tools solve of the same unmodified constraint set, and an option
+        that does not solve AND pass independent validation is not returned at all. The
+        alternatives are saved as PENDING proposals against the current revision, so
+        approving one automatically makes the others stale.
+        """
+        if not isinstance(request, RepairScheduleRequest):
+            raise ScheduleValidationError(
+                ["Recovery planning requires a valid RepairScheduleRequest object."]
+            )
+
+        active_state = self.repository.get_active_schedule()
+        self._validate_repair_request(request, active_state)
+
+        resolved_affected = detect_affected_activity_ids(active_state, request) | set(
+            request.affected_activity_ids
+        )
+        if not resolved_affected:
+            return RecoveryPlan(
+                reason=request.reason,
+                base_revision=active_state.revision_number,
+                affected_activity_ids=[],
+                alternatives=[],
+                rejected_strategies=[],
+                summary=(
+                    f"No class is affected by '{request.reason}', so no recovery is "
+                    "needed."
+                ),
+            )
+
+        alternatives: list[ScheduleProposal] = []
+        rejected: list[str] = []
+
+        substitution, substitution_reason = self._propose_substitution_recovery(
+            request, active_state, resolved_affected
+        )
+        if substitution is not None:
+            alternatives.append(substitution)
+        else:
+            rejected.append(f"SUBSTITUTE_INSTRUCTOR: {substitution_reason}")
+
+        if len(alternatives) < max_alternatives:
+            reschedule = self.propose_repair(
+                request.model_copy(update={"allow_move_others": False})
+            )
+            if reschedule.validation_passed and reschedule.status == ProposalStatus.PENDING:
+                alternatives.append(reschedule)
+            else:
+                rejected.append(
+                    "RESCHEDULE_AFFECTED: "
+                    + (
+                        "; ".join(reschedule.validation_errors)
+                        or reschedule.solver_message
+                        or "no valid placement found without moving other classes."
+                    )
+                )
+
+        if request.allow_move_others and len(alternatives) < max_alternatives:
+            displaced = self.propose_repair(
+                request.model_copy(update={"allow_move_others": True})
+            )
+            if displaced.validation_passed and displaced.status == ProposalStatus.PENDING:
+                alternatives.append(displaced)
+            else:
+                rejected.append(
+                    "RESCHEDULE_WITH_DISPLACEMENT: "
+                    + (
+                        "; ".join(displaced.validation_errors)
+                        or displaced.solver_message
+                        or "no valid placement found even when other classes may move."
+                    )
+                )
+        elif not request.allow_move_others:
+            rejected.append(
+                "RESCHEDULE_WITH_DISPLACEMENT: not attempted because the request did not "
+                "authorize moving unaffected classes (allow_move_others=False)."
+            )
+
+        alternatives = alternatives[:max_alternatives]
+        if alternatives:
+            summary = (
+                f"{len(alternatives)} solved and independently validated recovery "
+                f"option(s) for '{request.reason}' affecting "
+                f"{len(resolved_affected)} class(es)."
+            )
+        else:
+            summary = (
+                f"No valid recovery exists for '{request.reason}' affecting "
+                f"{len(resolved_affected)} class(es) without relaxing a hard constraint. "
+                "ZeroClash will not present an unsolved or unvalidated timetable."
+            )
+
+        return RecoveryPlan(
+            reason=request.reason,
+            base_revision=active_state.revision_number,
+            affected_activity_ids=sorted(resolved_affected),
+            alternatives=alternatives,
+            rejected_strategies=rejected,
+            summary=summary,
+        )
+
     def _report_missing_generation_inputs(
         self,
         active_state: ScheduleState,
@@ -1374,6 +2112,140 @@ class SchedulerService:
         )
         return self.repository.save_proposal(proposal)
 
+    def describe_teacher_changes(
+        self,
+        baseline_state: ScheduleState,
+        proposal: ScheduleProposal,
+    ) -> list[TeacherChange]:
+        """List every teacher change to an EXISTING class and whether it may be automatic.
+
+        A change may be committed without a human only when all of these hold: the class
+        has a subject requirement that explicitly permits automatic substitution, the
+        replacement is on that subject's approved list, and the replacement has a
+        recorded weekly limit that the new load stays within. Availability and clashes
+        are enforced separately by the independent validator. Anything missing or
+        unclear yields a reason, and any reason means an administrator must approve.
+        """
+        baseline = {a.id: a for a in baseline_state.activities}
+        requirements = {r.id: r for r in baseline_state.subject_requirements}
+        people = {p.id: p for p in baseline_state.people} | {
+            p.id: p for p in proposal.proposed_state.people
+        }
+        load = weekly_teaching_load(proposal.proposed_state.activities)
+
+        def name_of(person_id: str | None) -> str | None:
+            if person_id is None:
+                return None
+            return people[person_id].name if person_id in people else person_id
+
+        context = proposal.repair_context
+        disruption = context.reason if context else proposal.summary
+        if context and context.unavailable_people:
+            # The caller's reason may be missing or generic, so Python always records
+            # who was reported unavailable and exactly when.
+            absences = "; ".join(
+                f"{name_of(entry.entity_id)} unavailable "
+                + ", ".join(
+                    f"{w.day.value} {slot_to_clock(w.start_slot)}-{slot_to_clock(w.end_slot)}"
+                    for w in entry.windows
+                )
+                for entry in context.unavailable_people
+            )
+            disruption = f"{disruption} ({absences})"
+
+        changed: list[tuple[Activity, Activity]] = [
+            (baseline[a.id], a)
+            for a in proposal.proposed_state.activities
+            if a.id in baseline
+            and set(activity_instructor_ids(a))
+            != set(activity_instructor_ids(baseline[a.id]))
+        ]
+        affected = sorted(
+            set(proposal.affected_activity_ids) | {after.id for _, after in changed}
+        )
+
+        changes: list[TeacherChange] = []
+        for before, after in changed:
+            old_ids = set(activity_instructor_ids(before))
+            new_ids = set(activity_instructor_ids(after))
+            added = sorted(new_ids - old_ids)
+            removed = sorted(old_ids - new_ids)
+            replacement = added[0] if added else None
+            reasons: list[str] = []
+
+            requirement = requirements.get(before.subject_requirement_id or "")
+            is_lead_swap = (
+                len(added) == 1
+                and removed == [before.person_id]
+                and after.person_id == replacement
+            )
+            if not is_lead_swap:
+                reasons.append(
+                    "Only a one-for-one lead substitution can be automatic; this changes "
+                    "the teaching team in another way."
+                )
+            if requirement is None:
+                reasons.append(
+                    "This class has no subject requirement, so no substitution "
+                    "authorization is recorded."
+                )
+            else:
+                if not requirement.allow_automatic_substitution:
+                    reasons.append(
+                        f"'{requirement.subject}' does not grant automatic substitution."
+                    )
+                if replacement is not None and replacement not in requirement.instructor_ids:
+                    reasons.append(
+                        f"{name_of(replacement)} is not an approved teacher of "
+                        f"'{requirement.subject}'."
+                    )
+            if replacement is not None:
+                person = people.get(replacement)
+                if person is None or not person.availability:
+                    reasons.append(f"No confirmed availability for {name_of(replacement)}.")
+                if person is None or person.max_weekly_slots is None:
+                    reasons.append(
+                        f"No weekly workload limit is recorded for {name_of(replacement)}, "
+                        "so workload cannot be confirmed."
+                    )
+                elif load.get(replacement, 0) > person.max_weekly_slots:
+                    reasons.append(
+                        f"This would exceed the weekly workload limit of {person.name}."
+                    )
+
+            from_id = removed[0] if removed else None
+            changes.append(
+                TeacherChange(
+                    reason=disruption,
+                    activity_id=after.id,
+                    activity_title=after.title,
+                    from_person_id=from_id,
+                    from_person_name=name_of(from_id),
+                    to_person_id=replacement,
+                    to_person_name=name_of(replacement),
+                    affected_activity_ids=affected,
+                    approval_reasons=reasons,
+                )
+            )
+        return changes
+
+    def set_automatic_substitution(
+        self, permitted_requirement_ids: list[str], actor: str = "human"
+    ) -> ScheduleState:
+        """Grant or revoke automatic substitution. This is an administrator action only."""
+        if actor == AUTONOMOUS_ACTOR:
+            raise ScheduleValidationError(
+                ["The agent cannot grant itself automatic substitution permission."]
+            )
+        state = self.repository.get_active_schedule()
+        known = {r.id for r in state.subject_requirements}
+        unknown = sorted(set(permitted_requirement_ids) - known)
+        if unknown:
+            raise EntityNotFoundError("subject requirement", unknown[0])
+        return self.repository.set_automatic_substitution(
+            set(permitted_requirement_ids), actor=actor
+        )
+
     def approve_proposal(
         self,
         proposal_id: str,
@@ -1417,6 +2289,19 @@ class SchedulerService:
             return self.repository.commit_proposal(proposal_id, actor=actor)
 
         self._verify_stored_proposal_before_commit(proposal, active_state)
+
+        # Defense in depth: whatever called us, an autonomous commit may not change a
+        # teacher without recorded authorization. The proposal stays PENDING.
+        if actor == AUTONOMOUS_ACTOR:
+            blocked = [
+                reason
+                for change in self.describe_teacher_changes(active_state, proposal)
+                for reason in change.approval_reasons
+            ]
+            if blocked:
+                raise ScheduleValidationError(
+                    ["Administrator approval is required for this teacher change.", *blocked]
+                )
 
         return self.repository.commit_proposal(proposal_id, actor=actor)
 
@@ -1678,6 +2563,7 @@ class SchedulerService:
                 allow_move_others=ctx.allow_move_others,
                 affected_activity_ids=expected_affected,
                 extra_unavailability=reconstructed_request,
+                authorized_substitutions=list(ctx.authorized_substitutions),
             )
             if not live_validation.passed or live_validation.errors:
                 raise ScheduleValidationError(

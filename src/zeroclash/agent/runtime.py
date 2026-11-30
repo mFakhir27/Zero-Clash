@@ -118,6 +118,17 @@ def _extract_function_calls(interaction: Any) -> list[tuple[str, str, Any]]:
     return calls
 
 
+# Bounded: Python asks the model to finish an incomplete supported workflow at most once.
+MAX_COMPLETION_CHECKS = 1
+_GENERATION_PENDING_FOLLOW_UP = (
+    "[Automated ZeroClash workflow check, not a new user request] You created an "
+    "institution workspace in this turn, but it contains no timetable yet and "
+    "generate_full_timetable has not been called. If the user's request asked for a "
+    "timetable, call generate_full_timetable now. If they asked only to set up the "
+    "institution, say clearly that no timetable has been generated."
+)
+
+
 class ZeroClashAgentRuntime:
     """Orchestrates bilingual Gemini Interactions API calls with autonomous or approval execution."""
 
@@ -196,6 +207,7 @@ class ZeroClashAgentRuntime:
         *,
         execution_mode: AgentExecutionMode | None = None,
         allow_move_others_authorized: bool = False,
+        allow_workspace_replace_authorized: bool = False,
     ) -> AgentTurnResult:
         """Run one complete user turn through the Gemini Interactions API and approved tools."""
         turn_start = time.perf_counter()
@@ -203,11 +215,15 @@ class ZeroClashAgentRuntime:
         effective_mode: AgentExecutionMode = (
             execution_mode if execution_mode is not None else self.execution_mode
         )
+        try:
+            current_timezone = self.tool_executor.scheduler_service.repository.get_active_schedule().timezone
+        except Exception:
+            current_timezone = self._timezone
         turn_system_instruction = (
             self.system_instruction
-            if effective_mode == self.execution_mode
+            if effective_mode == self.execution_mode and current_timezone == self._timezone
             else build_system_instruction(
-                timezone=self._timezone,
+                timezone=current_timezone,
                 execution_mode=effective_mode,
             )
         )
@@ -257,6 +273,7 @@ class ZeroClashAgentRuntime:
             execution_mode=effective_mode,
             allow_move_others_authorized=allow_move_others_authorized,
             session=active_session,
+            allow_workspace_replace_authorized=allow_workspace_replace_authorized,
         )
         turn_history_start = len(active_session.history_steps)
         turn_start_interaction_id = active_session.last_interaction_id
@@ -270,6 +287,10 @@ class ZeroClashAgentRuntime:
         requires_human_approval = False
         unrecovered_mutation_failure = False
         pending_function_results: list[dict[str, Any]] | None = None
+        # Python-tracked workflow postcondition: a workspace created in this turn is not
+        # a timetable until generation has at least been attempted.
+        awaiting_generation = False
+        follow_up_input: str | None = None
 
         def _abort_turn(
             *,
@@ -286,7 +307,9 @@ class ZeroClashAgentRuntime:
                 active_session.last_interaction_id = turn_start_interaction_id
                 active_session.last_interaction_model = turn_start_interaction_model
 
-            is_partial = bool(committed_proposals)
+            is_partial = bool(trace.committed_revisions)
+            if awaiting_generation:
+                trace.incomplete_workflow_steps.append("generate_full_timetable")
             final_msg = message
             if is_partial and "committed" not in final_msg.lower():
                 rev_summary = ", ".join(str(r) for r in trace.committed_revisions)
@@ -391,7 +414,7 @@ class ZeroClashAgentRuntime:
                     payload = (
                         pending_function_results
                         if pending_function_results is not None
-                        else user_message
+                        else (follow_up_input or user_message)
                     )
                     return (
                         {
@@ -413,7 +436,9 @@ class ZeroClashAgentRuntime:
                 )
 
             payload = (
-                pending_function_results if pending_function_results is not None else user_message
+                pending_function_results
+                if pending_function_results is not None
+                else (follow_up_input or user_message)
             )
             return ({**base_kwargs, "input": payload}, False, True)
 
@@ -651,12 +676,42 @@ class ZeroClashAgentRuntime:
                         error_category="malformed_response",
                     )
 
+                if (
+                    awaiting_generation
+                    and trace.completion_check_count < MAX_COMPLETION_CHECKS
+                    and trace.model_round_count < self.max_model_rounds_per_turn
+                    and active_session.can_make_request()
+                ):
+                    trace.completion_check_count += 1
+                    trace.recovery_events.append(
+                        "Workflow completion check: the workspace was created but timetable "
+                        "generation had not been attempted; asked the model to continue."
+                    )
+                    follow_up_input = _GENERATION_PENDING_FOLLOW_UP
+                    pending_function_results = None
+                    active_session.append_step(
+                        {
+                            "type": "user_input",
+                            "content": [{"type": "text", "text": follow_up_input}],
+                        }
+                    )
+                    continue
+
+                if awaiting_generation:
+                    trace.incomplete_workflow_steps.append("generate_full_timetable")
+                    final_text = (
+                        f"{final_text}\n\nZeroClash status check: the institution workspace "
+                        "was created, but NO timetable has been generated yet."
+                    )
+
                 is_clarification = (
                     created_proposal is None
-                    and not committed_proposals
+                    and not trace.committed_revisions
                     and "?" in final_text
                 )
-                is_partial = bool(committed_proposals) and unrecovered_mutation_failure
+                is_partial = awaiting_generation or (
+                    bool(trace.committed_revisions) and unrecovered_mutation_failure
+                )
                 trace.clarification_requested = is_clarification
                 trace.partial_completion = is_partial
                 trace.mutation_count = self.tool_executor.mutation_count_in_turn
@@ -716,6 +771,8 @@ class ZeroClashAgentRuntime:
                 if outcome.record.idempotent_replay:
                     trace.idempotent_replay_count += 1
                 trace.tool_calls.append(outcome.record)
+                if not outcome.record.idempotent_replay:
+                    trace.teacher_changes.extend(outcome.record.teacher_changes)
 
                 if outcome.record.solver_status is not None:
                     trace.solver_statuses.append(outcome.record.solver_status)
@@ -726,6 +783,19 @@ class ZeroClashAgentRuntime:
                     and outcome.record.proposal_id not in trace.proposal_ids
                 ):
                     trace.proposal_ids.append(outcome.record.proposal_id)
+
+                if tool_name == "generate_full_timetable":
+                    awaiting_generation = False
+                if (
+                    tool_name == "create_institution_workspace"
+                    and outcome.record.committed
+                ):
+                    # A workspace commit has a revision but no proposal.
+                    awaiting_generation = True
+                    unrecovered_mutation_failure = False
+                    trace.auto_committed = True
+                    if outcome.record.committed_revision is not None:
+                        trace.committed_revisions.append(outcome.record.committed_revision)
 
                 if outcome.record.committed and outcome.record.proposal_id is not None:
                     unrecovered_mutation_failure = False
@@ -754,7 +824,7 @@ class ZeroClashAgentRuntime:
                 if not outcome.record.succeeded:
                     if outcome.record.error:
                         trace.errors.append(outcome.record.error)
-                    if tool_name != "get_schedule_overview":
+                    if tool_name not in ("get_schedule_overview", "get_institution_profile"):
                         unrecovered_mutation_failure = True
 
                 if outcome.committed_proposal is not None:

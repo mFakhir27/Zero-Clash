@@ -7,7 +7,6 @@ import streamlit as st
 
 from zeroclash.agent import AgentSessionState, AgentTurnResult, check_client_readiness
 from zeroclash.config import AgentExecutionMode, Settings
-from zeroclash.data import DEPARTMENT_NAME
 from zeroclash.domain import (
     DAY_ORDER,
     ActivityTimeRequirement,
@@ -25,6 +24,13 @@ from zeroclash.domain import (
 )
 from zeroclash.repository import LocalJsonRepository
 from zeroclash.services import SchedulerService, format_slot_time
+from zeroclash.ui.education_tabs import (
+    render_academic_structure_tab,
+    render_ai_builder_section,
+    render_faculty_resources_tab,
+    render_institution_setup_tab,
+    render_live_operations_section,
+)
 from zeroclash.ui.state import (
     approve_staged_proposal,
     dispatch_agent_prompt,
@@ -45,18 +51,21 @@ from zeroclash.ui.view_models import (
     format_history_rows,
     format_karachi_timestamp,
     format_trace_badges,
+    working_day_values,
+    working_week_label,
 )
 
 
 def render_top_header_bar(active_state: ScheduleState) -> None:
-    """Render top header with real BSCS department info, session call counter, and CSV export."""
+    """Render the active institution header, session call counter, and CSV export."""
     agent_session: AgentSessionState = st.session_state["zc_agent_session"]
     updated_str = format_karachi_timestamp(active_state.timezone, active_state.updated_at)
 
     h_left, h_mid, h_right = st.columns([3.2, 1.4, 1.1])
     with h_left:
-        st.markdown(f"#### {DEPARTMENT_NAME}")
+        st.markdown(f"#### {active_state.profile.name}")
         st.caption(
+            f"{active_state.profile.institution_type.value.title()} · "
             f"Active Revision **#{active_state.revision_number}** · "
             f"Timezone `{active_state.timezone}` · Last Updated `{updated_str}`"
         )
@@ -183,7 +192,7 @@ def _render_card_html(card: TimetableCardView) -> str:
     if card.kind == "jummah":
         return (
             f'<div class="zc-jummah-card">'
-            f'<div class="zc-jummah-title">Jummah Prayer Break</div>'
+            f'<div class="zc-jummah-title">{esc(card.title)}</div>'
             f'<div style="font-size:0.74rem;margin-bottom:0.15rem;">{esc(card.time_range)} &middot; Mandatory Lockout</div>'
             f'<div class="zc-jummah-sub">{esc(card.badge_text)}</div>'
             f"</div>"
@@ -274,13 +283,18 @@ def render_timetable_workspace_tab(
             label_visibility="collapsed",
         )
     with f_col3:
+        # A workspace switch can leave days selected that the new institution lacks.
+        allowed_days = working_day_values(active_state.profile)
+        stored_days = st.session_state.get("zc_timetable_days")
+        if stored_days is not None and not set(stored_days) <= set(allowed_days):
+            del st.session_state["zc_timetable_days"]
         selected_day_vals = st.multiselect(
             "Academic Days",
-            options=[d.value for d in DAY_ORDER],
-            default=[d.value for d in DAY_ORDER],
+            options=working_day_values(active_state.profile),
+            default=working_day_values(active_state.profile),
             key="zc_timetable_days",
             label_visibility="collapsed",
-            placeholder="All Days (MON-FRI)",
+            placeholder=f"All Days ({working_week_label(active_state.profile)})",
         )
     with f_col4:
         if st.button("Run Diagnostic", key="btn_run_diagnostic", width="stretch"):
@@ -335,7 +349,11 @@ def render_timetable_workspace_tab(
     render_staged_proposal_banner(active_state, pending_proposal)
 
     # 3. Weekly Timetable Grid
-    chosen_days = [DayOfWeek(d) for d in selected_day_vals] if selected_day_vals else list(DAY_ORDER)
+    chosen_days = (
+        [DayOfWeek(d) for d in selected_day_vals]
+        if selected_day_vals
+        else list(active_state.profile.working_days)
+    )
     grid_columns = build_timetable_grid(
         active_state,
         pending_proposal=pending_proposal,
@@ -352,7 +370,10 @@ def render_timetable_workspace_tab(
                 if col_view.staged_count > 0
                 else ""
             )
-            jummah_note = " &middot; Jummah" if col_view.day == DayOfWeek.FRI else ""
+            jummah_note = "".join(
+                f" &middot; {esc(brk.name)}"
+                for brk in active_state.profile.breaks_for_day(col_view.day)
+            )
             st.markdown(
                 f'<div class="zc-day-header">'
                 f'<div class="zc-day-title">{esc(col_view.day_name)}</div>'
@@ -451,6 +472,7 @@ def render_copilot_section() -> None:
                 "committed_revisions": last_turn.committed_revisions,
                 "committed_proposal_ids": last_turn.committed_proposal_ids,
                 "pending_proposal_ids": last_turn.trace.pending_proposal_ids,
+                "teacher_changes": last_turn.trace.teacher_changes,
                 "partial_completion": last_turn.partial_completion,
                 "api_request_count": last_turn.trace.api_request_count,
                 "session_calls_used": last_turn.trace.session_calls_used,
@@ -493,8 +515,8 @@ def render_copilot_section() -> None:
             prompt_input = st.text_input(
                 "Scheduling Instruction",
                 placeholder=(
-                    'Instruct ZeroClash in English or Roman Urdu (e.g., "Add a Database Systems Lab '
-                    'for BSCS-4A on Tuesday" or "Sir Bilal Wednesday ko available nahi hain...")'
+                    'Instruct ZeroClash in English or Roman Urdu (e.g., "Add a lab for one '
+                    'section on Tuesday" or "Sir Bilal Wednesday ko available nahi hain...")'
                 ),
                 label_visibility="collapsed",
                 key="zc_copilot_text_input",
@@ -532,7 +554,7 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
         with g_col1:
             gen_reason = st.text_input(
                 "Generation Reason",
-                value="Complete BSCS department timetable generation",
+                value=f"Complete {active_state.profile.name} timetable generation",
             )
             group_choices = {g.id: f"{g.name} (Size {g.size})" for g in active_state.groups}
             selected_groups = st.multiselect(
@@ -565,7 +587,7 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
             with p_c1:
                 pin_days = st.multiselect(
                     "Mandatory Day(s)",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                 )
             with p_c2:
                 pin_slots = st.multiselect(
@@ -606,7 +628,7 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
                 st.error(f"Invalid generation request: {exc}")
 
     st.divider()
-    st.markdown("#### Department Academic Catalog (Read-Only Live State)")
+    st.markdown("#### Academic Catalog (Read-Only Live State)")
     cat_t1, cat_t2, cat_t3, cat_t4 = st.tabs(
         [
             f"Courses & Labs ({len(active_state.activities)})",
@@ -696,7 +718,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
     st.caption(
         f"Active Mode: **{execution_mode.upper()}** · "
         f"Unrelated Movement Authorized: **{allow_move_auth}**. "
-        "All manual forms validate via Pydantic, solve with OR-Tools CP-SAT, check all 19 hard invariants, "
+        "All manual forms validate via Pydantic, solve with OR-Tools CP-SAT, check every hard invariant, "
         "and enforce identical movement-authorization rules as the autonomous agent."
     )
 
@@ -731,7 +753,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
                 add_equip_types = st.multiselect("Additional Portable Equipment", options=equip_types)
                 add_req_days = st.multiselect(
                     "Hard Required Day(s) (Mandatory)",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                 )
                 add_req_slots = st.multiselect(
                     "Hard Required Start Slot(s) (Mandatory)",
@@ -740,7 +762,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
                 )
                 add_pref_days = st.multiselect(
                     "Soft Preferred Day(s)",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                 )
                 add_pref_res = st.multiselect(
                     "Soft Preferred Room(s)",
@@ -809,7 +831,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
                 with u2:
                     upd_req_days = st.multiselect(
                         "Hard Required Day(s) (Mandatory)",
-                        options=[d.value for d in DAY_ORDER],
+                        options=working_day_values(active_state.profile),
                     )
                     upd_req_slots = st.multiselect(
                         "Hard Required Start Slot(s) (Mandatory)",
@@ -893,7 +915,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
             with r2:
                 rep_day = st.selectbox(
                     "Unavailable Day",
-                    options=[d.value for d in DAY_ORDER],
+                    options=working_day_values(active_state.profile),
                     format_func=lambda dv: f"{dv} ({DAY_DISPLAY_NAMES[DayOfWeek(dv)]})",
                 )
                 s_c1, s_c2 = st.columns(2)
@@ -967,7 +989,7 @@ def render_history_and_export_tab(active_state: ScheduleState) -> None:
     st.markdown("#### Schedule Export Center")
     st.caption(
         "Export the committed active schedule using verified local formatters (stdlib CSV and "
-        "self-contained printable HTML with Friday Jummah break)."
+        "self-contained printable HTML including every configured break)."
     )
 
     csv_payload = export_timetable_csv(active_state)
@@ -978,7 +1000,7 @@ def render_history_and_export_tab(active_state: ScheduleState) -> None:
         st.download_button(
             label=f"Download Active Timetable CSV (Rev #{active_state.revision_number})",
             data=csv_payload,
-            file_name=f"zeroclash_bscs_rev_{active_state.revision_number}.csv",
+            file_name=f"zeroclash_timetable_rev_{active_state.revision_number}.csv",
             mime="text/csv",
             key="tab4_download_csv",
             type="primary",
@@ -988,7 +1010,7 @@ def render_history_and_export_tab(active_state: ScheduleState) -> None:
         st.download_button(
             label=f"Download Printable Timetable HTML (Rev #{active_state.revision_number})",
             data=html_payload,
-            file_name=f"zeroclash_bscs_printable_rev_{active_state.revision_number}.html",
+            file_name=f"zeroclash_printable_rev_{active_state.revision_number}.html",
             mime="text/html",
             key="tab4_download_html",
             width="stretch",
@@ -1008,23 +1030,36 @@ def render_main_workspace(
     diagnostic: DiagnosticSummary,
     pending_proposal: ScheduleProposal | None,
 ) -> None:
-    """Render top header, global status notifications, and the 4 main ZeroClash tabs."""
+    """Render the header, status notifications, and the seven workspace sections."""
     render_top_header_bar(active_state)
     _render_status_banner()
 
-    tab1, tab2, tab3, tab4 = st.tabs(
+    setup, structure, faculty, builder, workspace, live, history = st.tabs(
         [
-            "Timetable & Agent Workspace",
-            "Generator & Catalog",
-            "Manual Operations",
+            "Institution Setup",
+            "Academic Structure",
+            "Faculty & Resources",
+            "AI Timetable Builder",
+            "Timetable Workspace",
+            "Live Operations",
             "History & Export",
         ]
     )
-    with tab1:
-        render_timetable_workspace_tab(active_state, diagnostic, pending_proposal)
-    with tab2:
+    with setup:
+        render_institution_setup_tab(active_state)
+    with structure:
+        render_academic_structure_tab(active_state)
+    with faculty:
+        render_faculty_resources_tab(active_state)
+    with builder:
+        render_ai_builder_section(active_state)
         render_generator_and_catalog_tab(active_state)
-    with tab3:
+    with workspace:
+        render_timetable_workspace_tab(active_state, diagnostic, pending_proposal)
+    with live:
+        render_live_operations_section(active_state)
+        st.divider()
+        st.markdown("#### Manual Operations")
         render_manual_operations_tab(active_state)
-    with tab4:
+    with history:
         render_history_and_export_tab(active_state)

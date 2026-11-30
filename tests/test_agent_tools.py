@@ -47,13 +47,14 @@ def _make_executor(
 
 
 def test_tool_declarations_allowlist_forbid_approval_and_validate_with_sdk() -> None:
-    """Scenarios 1 & 3: Only the approved tools exist (4 incremental + 1 complete generation),
-    no commit/approval tools exist, and the SDK accepts every declaration."""
+    """Scenarios 1 & 3: Only the approved tools exist (4 incremental, 1 complete
+    generation, 1 institution read, 1 workspace creation, 1 recovery planner), no
+    commit/approval tools exist, and the SDK accepts every declaration."""
     tools = build_tool_declarations()
     names = [t["name"] for t in tools]
 
     assert tuple(names) == APPROVED_TOOL_NAMES
-    assert len(tools) == 5
+    assert len(tools) == len(APPROVED_TOOL_NAMES)
     assert names[:4] == [
         "get_schedule_overview",
         "propose_add",
@@ -61,6 +62,11 @@ def test_tool_declarations_allowlist_forbid_approval_and_validate_with_sdk() -> 
         "propose_repair",
     ]
     assert names[4] == "generate_full_timetable"
+    assert names[5:] == [
+        "get_institution_profile",
+        "create_institution_workspace",
+        "propose_recovery_alternatives",
+    ]
     assert set(names).isdisjoint(FORBIDDEN_MUTATION_TOOL_NAMES)
 
     for tool in tools:

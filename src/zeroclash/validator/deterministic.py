@@ -17,23 +17,24 @@ from zeroclash.domain.disruption import (
     parse_extra_unavailability,
 )
 from zeroclash.domain.models import (
-    DEFAULT_INSTITUTION_TIMEZONE,
-    JUMMA_BREAK_DAY,
-    JUMMA_BREAK_SLOTS,
     SLOTS_PER_DAY,
     Activity,
     Assignment,
     CatalogAdditions,
     DayOfWeek,
     Group,
+    InstitutionProfile,
+    InstructorSubstitution,
     OperationType,
     Person,
     Resource,
     ScheduleState,
+    SubjectRequirement,
     activity_instructor_ids,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
     resolve_updated_preferences,
+    workload_violations,
 )
 from zeroclash.domain.requests import (
     RepairScheduleRequest,
@@ -47,6 +48,7 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "end_of_day_bound_le_20",
     "assignment_duration_matches_activity",
     "no_person_overlap",
+    "instructor_weekly_workload_respected",
     "co_instructors_distinct_and_resolvable",
     "co_instructor_simultaneous_availability_respected",
     "no_group_overlap",
@@ -60,15 +62,39 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "group_availability_respected",
     "resource_operating_hours_respected",
     "friday_jummah_break_respected",
+    "institution_working_days_respected",
+    "institution_operating_window_respected",
+    "institution_break_windows_respected",
+    "institution_profile_preserved",
     "institution_timezone_asia_karachi",
+    "institution_timezone_matches_profile",
     "operation_preservation_policy",
     "existing_catalog_records_preserved",
     "candidate_catalog_additions_authorized",
     "no_unauthorized_resource_additions",
+    "subject_requirements_preserved",
+    "subject_requirement_references_valid",
+    "repair_substitutions_limited_to_affected_activities",
+    "repair_substitutions_require_absent_instructor",
+    "repair_substitutions_authorized_by_subject_requirement",
     "explicit_required_day_slot_constraints_respected",
     "generation_activity_catalog_preserved",
     "generation_all_required_activities_scheduled_exactly_once",
     "generation_out_of_scope_activities_preserved",
+)
+
+
+WORKSPACE_CHECKED_CONSTRAINTS: tuple[str, ...] = (
+    "institution_profile_internally_consistent",
+    "institution_timezone_matches_profile",
+    "workspace_has_no_assignments",
+    "entity_references_exist",
+    "subject_requirement_references_valid",
+    "every_section_has_at_least_one_class",
+    "every_activity_has_a_compatible_room",
+    "person_availability_within_operating_windows",
+    "group_availability_within_operating_windows",
+    "weekly_slot_demand_is_satisfiable",
 )
 
 
@@ -83,7 +109,7 @@ class ValidationResult(BaseModel):
 
 def _activity_core_signature(
     activity: Activity,
-) -> tuple[str, str, tuple[str, ...], str, int, str, tuple[str, ...]]:
+) -> tuple[str, str, tuple[str, ...], str, int, str, tuple[str, ...], str | None]:
     """Return comparable core definition tuple for activity preservation checks.
 
     Co-instructors are part of an activity's core definition, so silently adding or
@@ -97,6 +123,7 @@ def _activity_core_signature(
         activity.duration_slots,
         activity.required_resource_type.value,
         tuple(rt.value for rt in activity.additional_resource_types),
+        activity.subject_requirement_id,
     )
 
 
@@ -110,6 +137,118 @@ def _canonical_entity_map(
     a field-level edit to an existing record that identity comparison would miss.
     """
     return {entity.id: entity.model_dump(mode="json") for entity in entities}
+
+
+def _canonical_requirement_map(
+    requirements: list[SubjectRequirement],
+) -> dict[str, dict[str, Any]]:
+    """Return {requirement_id: canonical JSON dump} for byte-exact comparison."""
+    return {req.id: req.model_dump(mode="json") for req in requirements}
+
+
+def _check_institution_configuration_preserved(
+    baseline_state: ScheduleState,
+    candidate_state: ScheduleState,
+    operation: OperationType,
+    errors: list[str],
+) -> None:
+    """Verify a scheduling proposal leaves the institution's configuration untouched.
+
+    `institution_profile_preserved` - a proposal may place activities; it may never
+    change the institution's working week, operating window, break windows, timezone,
+    type, or name. Allowing that would let a proposal quietly delete the constraint it
+    was about to violate.
+
+    `subject_requirements_preserved` - the weekly teaching requirements are academic
+    policy, not a scheduling decision, so a proposal may not add, remove, or edit one.
+    """
+    baseline_profile = baseline_state.profile.model_dump(mode="json")
+    candidate_profile = candidate_state.profile.model_dump(mode="json")
+    if baseline_profile != candidate_profile:
+        changed = sorted(
+            key
+            for key in set(baseline_profile) | set(candidate_profile)
+            if baseline_profile.get(key) != candidate_profile.get(key)
+        )
+        errors.append(
+            f"{operation.value} modified the institution profile field(s) {changed}; a "
+            "scheduling proposal may never change the institution's own configuration."
+        )
+
+    base_reqs = _canonical_requirement_map(baseline_state.subject_requirements)
+    cand_reqs = _canonical_requirement_map(candidate_state.subject_requirements)
+    removed = sorted(set(base_reqs) - set(cand_reqs))
+    if removed:
+        errors.append(
+            f"{operation.value} removed subject requirement(s) {removed}; a scheduling "
+            "proposal may never delete academic teaching requirements."
+        )
+    added = sorted(set(cand_reqs) - set(base_reqs))
+    if added:
+        errors.append(
+            f"{operation.value} introduced subject requirement(s) {added}; a scheduling "
+            "proposal may never create academic teaching requirements."
+        )
+    modified = sorted(
+        req_id
+        for req_id in (set(base_reqs) & set(cand_reqs))
+        if base_reqs[req_id] != cand_reqs[req_id]
+    )
+    if modified:
+        errors.append(
+            f"{operation.value} modified subject requirement(s) {modified}; a scheduling "
+            "proposal may never edit academic teaching requirements."
+        )
+
+
+def _check_subject_requirement_references(
+    state: ScheduleState, errors: list[str]
+) -> None:
+    """Verify every subject requirement and activity link resolves inside this state.
+
+    `subject_requirement_references_valid` - a requirement must point at a real student
+    group and at real, explicitly authorized instructors, and an activity that claims to
+    come from a requirement must name one that exists and must agree with it about the
+    student group. Nothing here is inferred: an unresolvable reference is an error, never
+    a guess.
+    """
+    person_ids = {person.id for person in state.people}
+    group_ids = {group.id for group in state.groups}
+    requirements_by_id = {req.id: req for req in state.subject_requirements}
+
+    for req in state.subject_requirements:
+        if req.group_id not in group_ids:
+            errors.append(
+                f"Subject requirement '{req.id}' ({req.subject}) references unknown student "
+                f"group '{req.group_id}'."
+            )
+        missing = sorted(
+            pid
+            for pid in (*req.instructor_ids, *req.co_instructor_ids)
+            if pid not in person_ids
+        )
+        if missing:
+            errors.append(
+                f"Subject requirement '{req.id}' ({req.subject}) references unknown "
+                f"instructor(s) {missing}."
+            )
+
+    for activity in state.activities:
+        if activity.subject_requirement_id is None:
+            continue
+        req = requirements_by_id.get(activity.subject_requirement_id)
+        if req is None:
+            errors.append(
+                f"Activity '{activity.id}' claims subject requirement "
+                f"'{activity.subject_requirement_id}', which does not exist."
+            )
+            continue
+        if req.group_id != activity.group_id:
+            errors.append(
+                f"Activity '{activity.id}' is assigned to student group "
+                f"'{activity.group_id}' but its subject requirement '{req.id}' is for "
+                f"group '{req.group_id}'."
+            )
 
 
 def _check_catalog_integrity(
@@ -229,17 +368,243 @@ def _check_catalog_integrity(
         )
 
 
-def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]) -> None:
-    """Validate Asia/Karachi institutional timezone and aware state timestamp."""
-    if state.timezone != DEFAULT_INSTITUTION_TIMEZONE:
+def _schedulable_slots_per_week(profile: InstitutionProfile) -> int:
+    """Return how many slots the institution's week actually offers for teaching."""
+    return sum(len(profile.open_slots_for_day(day)) for day in profile.working_days)
+
+
+def analyze_timetable_feasibility(state: ScheduleState) -> list[str]:
+    """Return the concrete arithmetic reasons this activity set cannot be timetabled.
+
+    These are necessary conditions derived by counting, with no OR-Tools involvement, so
+    each one names a REAL blocking constraint rather than guessing. An empty list means
+    no counting argument rules the timetable out; it does NOT promise the timetable is
+    feasible, because resource and availability interactions can still block it. Only a
+    solver run can establish feasibility, and only an UNSAT proof can establish
+    infeasibility.
+    """
+    blockers: list[str] = []
+    profile = state.profile
+    slots_per_week = _schedulable_slots_per_week(profile)
+    groups_by_id = {group.id: group for group in state.groups}
+    people_by_id = {person.id: person for person in state.people}
+
+    group_demand: dict[str, int] = {}
+    person_demand: dict[str, int] = {}
+    for activity in state.activities:
+        group_demand[activity.group_id] = (
+            group_demand.get(activity.group_id, 0) + activity.duration_slots
+        )
+        for instructor_id in activity_instructor_ids(activity):
+            person_demand[instructor_id] = (
+                person_demand.get(instructor_id, 0) + activity.duration_slots
+            )
+
+    for group_id, demand in sorted(group_demand.items()):
+        group = groups_by_id.get(group_id)
+        label = group.name if group else group_id
+        if demand > slots_per_week:
+            blockers.append(
+                f"Section '{label}' needs {demand} teaching slot(s) per week but the "
+                f"{'/'.join(d.value for d in profile.working_days)} working week offers "
+                f"only {slots_per_week} schedulable slot(s) after the operating window "
+                "and breaks are applied."
+            )
+            continue
+        if group is not None and group.availability:
+            available = len(
+                {
+                    (day, slot)
+                    for day, slot in expand_windows(group.availability)
+                    if slot in set(profile.open_slots_for_day(day))
+                }
+            )
+            if demand > available:
+                blockers.append(
+                    f"Section '{label}' needs {demand} teaching slot(s) per week but is "
+                    f"only available for {available} schedulable slot(s)."
+                )
+
+    for person_id, demand in sorted(person_demand.items()):
+        person = people_by_id.get(person_id)
+        label = person.name if person else person_id
+        if person is None or not person.availability:
+            continue
+        available = len(
+            {
+                (day, slot)
+                for day, slot in expand_windows(person.availability)
+                if slot in set(profile.open_slots_for_day(day))
+            }
+        )
+        if demand > available:
+            blockers.append(
+                f"Instructor '{label}' is assigned {demand} teaching slot(s) per week but "
+                f"is only available for {available} schedulable slot(s)."
+            )
+
+    blockers.extend(workload_violations(state.people, state.activities))
+
+    rooms_by_type: dict[ResourceType, list[Resource]] = {}
+    for resource in state.resources:
+        rooms_by_type.setdefault(resource.resource_type, []).append(resource)
+
+    type_demand: dict[ResourceType, int] = {}
+    for activity in state.activities:
+        type_demand[activity.required_resource_type] = (
+            type_demand.get(activity.required_resource_type, 0) + activity.duration_slots
+        )
+    for resource_type, demand in sorted(type_demand.items(), key=lambda item: item[0].value):
+        rooms = rooms_by_type.get(resource_type, [])
+        capacity_slots = len(rooms) * slots_per_week
+        if demand > capacity_slots:
+            blockers.append(
+                f"The timetable needs {demand} slot(s) of '{resource_type.value}' but the "
+                f"institution has {len(rooms)} such room(s), offering only "
+                f"{capacity_slots} room-slot(s) per week."
+            )
+
+    return blockers
+
+
+def validate_workspace_catalog(state: ScheduleState) -> ValidationResult:
+    """Independently verify a freshly created academic workspace before it is committed.
+
+    A workspace holds the catalog and the unscheduled activity set; it holds no
+    assignments, so this checks structural integrity and the counting conditions that
+    make a timetable possible at all. It never produces or approves a placement: the
+    timetable still has to come from OR-Tools and pass `validate_schedule`.
+
+    Zero dependencies on OR-Tools, Gemini, Streamlit, or Firestore.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    profile = state.profile
+
+    if state.timezone != profile.timezone:
         errors.append(
-            f"Institution timezone must be '{DEFAULT_INSTITUTION_TIMEZONE}', "
-            f"got '{state.timezone}'."
+            f"Workspace timezone '{state.timezone}' does not match the institution "
+            f"profile's timezone '{profile.timezone}'."
+        )
+
+    if state.assignments:
+        errors.append(
+            f"A newly created workspace must hold no timetable placements, but "
+            f"{len(state.assignments)} assignment(s) are present. The timetable must come "
+            "from the solver and pass independent validation."
+        )
+
+    _check_subject_requirement_references(state, errors)
+
+    people_by_id = {person.id: person for person in state.people}
+    groups_by_id = {group.id: group for group in state.groups}
+
+    for activity in state.activities:
+        missing = sorted(
+            pid for pid in activity_instructor_ids(activity) if pid not in people_by_id
+        )
+        if missing:
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) references unknown "
+                f"instructor(s) {missing}."
+            )
+        group = groups_by_id.get(activity.group_id)
+        if group is None:
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) references unknown student "
+                f"group '{activity.group_id}'."
+            )
+            continue
+        compatible = [
+            resource
+            for resource in state.resources
+            if is_primary_resource_compatible(
+                resource, activity.required_resource_type, group.size
+            )
+        ]
+        if not compatible:
+            errors.append(
+                f"No room of type '{activity.required_resource_type.value}' has capacity "
+                f">= {group.size} for section '{group.name}', so '{activity.title}' can "
+                "never be placed. Add a large enough room or reduce the section size."
+            )
+        for additional_type in activity.additional_resource_types:
+            if not any(
+                is_additional_resource_compatible(resource, (additional_type,))
+                for resource in state.resources
+            ):
+                errors.append(
+                    f"No resource of type '{additional_type.value}' exists for "
+                    f"'{activity.title}'."
+                )
+
+    scheduled_group_ids = {activity.group_id for activity in state.activities}
+    sections_without_classes = sorted(
+        group.name for group in state.groups if group.id not in scheduled_group_ids
+    )
+    if sections_without_classes:
+        errors.append(
+            f"Section(s) {sections_without_classes} have no classes at all, so creating "
+            "them would leave an empty cohort."
+        )
+
+    for person in state.people:
+        if not person.availability:
+            errors.append(
+                f"Instructor '{person.name}' has no availability, so no class can be "
+                "assigned to them. State their availability or use the institution's "
+                "configured operating window explicitly."
+            )
+            continue
+        outside = sorted(
+            f"{day.value} slot {slot}"
+            for day, slot in expand_windows(person.availability)
+            if slot not in set(profile.open_slots_for_day(day))
+        )
+        if outside:
+            warnings.append(
+                f"Instructor '{person.name}' states availability outside the institution's "
+                f"schedulable time ({len(outside)} slot(s), first: {outside[0]}); that time "
+                "can never be used."
+            )
+
+    for group in state.groups:
+        if not group.availability:
+            errors.append(
+                f"Section '{group.name}' has no availability, so nothing can be scheduled "
+                "for it. State its availability or use the institution's configured "
+                "operating window explicitly."
+            )
+
+    errors.extend(analyze_timetable_feasibility(state))
+
+    return ValidationResult(
+        passed=not errors,
+        errors=errors,
+        warnings=warnings,
+        checked_constraints=list(WORKSPACE_CHECKED_CONSTRAINTS),
+    )
+
+
+def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]) -> None:
+    """Validate the state's timezone against the institution's own declared timezone.
+
+    `institution_timezone_matches_profile` - the stored schedule timezone must equal the
+    institution profile's timezone, so a configuration change can never leave the active
+    schedule silently interpreted in a different zone. For the shipped Pakistani profile
+    that required value is Asia/Karachi, which is what
+    `institution_timezone_asia_karachi` has always meant.
+    """
+    expected_timezone = state.profile.timezone
+    if state.timezone != expected_timezone:
+        errors.append(
+            f"Institution timezone must be '{expected_timezone}' (the institution "
+            f"profile's configured timezone), got '{state.timezone}'."
         )
         return
 
     try:
-        karachi_tz = ZoneInfo(state.timezone)
+        institution_tz = ZoneInfo(state.timezone)
     except ZoneInfoNotFoundError:
         errors.append(f"Unable to load ZoneInfo('{state.timezone}').")
         return
@@ -248,12 +613,15 @@ def _check_timezone(state: ScheduleState, errors: list[str], warnings: list[str]
         errors.append("ScheduleState.updated_at must be timezone-aware.")
         return
 
-    converted = state.updated_at.astimezone(karachi_tz)
+    converted = state.updated_at.astimezone(institution_tz)
     if converted.tzinfo is None:
-        errors.append("Failed to convert ScheduleState.updated_at to Asia/Karachi.")
+        errors.append(
+            f"Failed to convert ScheduleState.updated_at to {expected_timezone}."
+        )
     elif state.updated_at.utcoffset() != converted.utcoffset():
         warnings.append(
-            "ScheduleState.updated_at was stored in a non-PKT offset and converted to Asia/Karachi."
+            "ScheduleState.updated_at was stored in a different UTC offset and converted "
+            f"to {expected_timezone}."
         )
 
 
@@ -289,6 +657,126 @@ def _check_required_placement(
         )
 
 
+def _check_repair_substitutions(
+    baseline_state: ScheduleState,
+    base_activities: Mapping[str, Activity],
+    affected_ids: set[str],
+    substitutions: list[InstructorSubstitution],
+    errors: list[str],
+    blocked_people: Mapping[str, set[tuple[DayOfWeek, int]]] | None = None,
+) -> dict[str, InstructorSubstitution]:
+    """Independently re-derive whether each claimed instructor substitution is authorized.
+
+    `repair_substitutions_limited_to_affected_activities` - a repair may only change the
+    lead instructor of an activity the disruption actually hit. Substituting anyone
+    else's class is a silent edit to an unrelated course.
+
+    `repair_substitutions_require_absent_instructor` - the instructor being replaced
+    must actually be reported unavailable during that class. A room closure, an
+    equipment failure, or a co-instructor's absence never justifies replacing a lead
+    instructor who is able to teach.
+
+    `repair_substitutions_authorized_by_subject_requirement` - the replacement must
+    appear in the `instructor_ids` pool of THAT activity's own subject requirement.
+    Eligibility is never inferred from a role, a name, or availability: an activity with
+    no subject requirement has no authorized substitutes at all.
+
+    Returns the substitutions that passed, keyed by activity ID, so the definition
+    preservation check can permit exactly those person_id changes and nothing else.
+    """
+    requirements_by_id = {req.id: req for req in baseline_state.subject_requirements}
+    authorized: dict[str, InstructorSubstitution] = {}
+
+    out_of_scope = sorted(
+        substitution.activity_id
+        for substitution in substitutions
+        if substitution.activity_id not in affected_ids
+    )
+    if out_of_scope:
+        errors.append(
+            f"REPAIR claims instructor substitutions for activity(s) {out_of_scope} that "
+            "the reported disruption did not affect; a repair may not reassign an "
+            "unrelated class."
+        )
+
+    for substitution in substitutions:
+        base_activity = base_activities.get(substitution.activity_id)
+        if base_activity is None:
+            errors.append(
+                f"REPAIR claims a substitution for unknown activity "
+                f"'{substitution.activity_id}'."
+            )
+            continue
+        if base_activity.person_id != substitution.from_person_id:
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' claims to replace "
+                f"'{substitution.from_person_id}', but that class is led by "
+                f"'{base_activity.person_id}'."
+            )
+            continue
+        baseline_assignment = next(
+            (
+                a
+                for a in baseline_state.assignments
+                if a.activity_id == substitution.activity_id
+            ),
+            None,
+        )
+        absent_slots = (blocked_people or {}).get(substitution.from_person_id, set())
+        if baseline_assignment is None or not any(
+            (baseline_assignment.day, slot) in absent_slots
+            for slot in range(
+                baseline_assignment.start_slot, baseline_assignment.end_slot
+            )
+        ):
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' replaces "
+                f"'{substitution.from_person_id}', who is not reported unavailable "
+                "during that class; only an absent instructor may be replaced."
+            )
+            continue
+        if base_activity.subject_requirement_id is None:
+            errors.append(
+                f"Activity '{substitution.activity_id}' ({base_activity.title}) has no "
+                "subject requirement, so no instructor is explicitly authorized to lead "
+                "it and no replacement can be approved. Record the subject's authorized "
+                "instructors first."
+            )
+            continue
+        if base_activity.subject_requirement_id != substitution.subject_requirement_id:
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' cites subject requirement "
+                f"'{substitution.subject_requirement_id}', but that class belongs to "
+                f"'{base_activity.subject_requirement_id}'."
+            )
+            continue
+        requirement = requirements_by_id.get(substitution.subject_requirement_id)
+        if requirement is None:
+            errors.append(
+                f"Substitution for '{substitution.activity_id}' cites subject requirement "
+                f"'{substitution.subject_requirement_id}', which does not exist."
+            )
+            continue
+        if substitution.to_person_id not in requirement.instructor_ids:
+            errors.append(
+                f"'{substitution.to_person_id}' is not an authorized instructor for "
+                f"'{requirement.subject}' (subject requirement "
+                f"'{requirement.id}' authorizes {sorted(requirement.instructor_ids)}), so "
+                "they may not take over this class."
+            )
+            continue
+        if substitution.to_person_id in base_activity.co_person_ids:
+            errors.append(
+                f"'{substitution.to_person_id}' already co-teaches "
+                f"'{substitution.activity_id}', so they cannot also become its lead "
+                "instructor."
+            )
+            continue
+        authorized[substitution.activity_id] = substitution
+
+    return authorized
+
+
 def _check_preservation_policy(
     baseline_state: ScheduleState,
     candidate_state: ScheduleState,
@@ -305,6 +793,8 @@ def _check_preservation_policy(
     locked_activity_ids: set[str] | None = None,
     required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
     required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
+    authorized_substitutions: list[InstructorSubstitution] | None = None,
+    blocked_people: Mapping[str, set[tuple[DayOfWeek, int]]] | None = None,
 ) -> None:
     """Verify operation-specific preservation and permission rules."""
     base_activities = {a.id: a for a in baseline_state.activities}
@@ -588,12 +1078,33 @@ def _check_preservation_policy(
         if missing:
             errors.append(f"REPAIR removed existing activities: {sorted(missing)}.")
 
+        approved_substitutions = _check_repair_substitutions(
+            baseline_state=baseline_state,
+            base_activities=base_activities,
+            affected_ids=affected_ids,
+            substitutions=list(authorized_substitutions or []),
+            errors=errors,
+            blocked_people=blocked_people,
+        )
+
         for act_id, base_act in base_activities.items():
             cand_act = cand_activities.get(act_id)
             if cand_act is not None and cand_act.model_dump() != base_act.model_dump():
-                errors.append(
-                    f"REPAIR altered definition of activity '{act_id}' ({base_act.title})."
+                # The ONLY definition change a repair may make is a lead-instructor
+                # swap that `_check_repair_substitutions` has independently authorized.
+                substitution = approved_substitutions.get(act_id)
+                expected_dump = (
+                    base_act.model_copy(
+                        update={"person_id": substitution.to_person_id}
+                    ).model_dump()
+                    if substitution is not None
+                    else None
                 )
+                if expected_dump is None or cand_act.model_dump() != expected_dump:
+                    errors.append(
+                        f"REPAIR altered definition of activity '{act_id}' "
+                        f"({base_act.title})."
+                    )
 
             if not allow_move_others and act_id not in affected_ids:
                 base_assign = base_assignments.get(act_id)
@@ -621,12 +1132,19 @@ def validate_schedule(
     required_days_by_activity: Mapping[str, set[DayOfWeek]] | None = None,
     required_start_slots_by_activity: Mapping[str, set[int]] | None = None,
     catalog_additions: CatalogAdditions | None = None,
+    authorized_substitutions: list[InstructorSubstitution] | None = None,
 ) -> ValidationResult:
     """Independently verify all hard scheduling constraints and operation policies.
 
     `catalog_additions`, when given, is the exact set of new people and student groups
     this proposal is authorized to introduce. Anything else appearing in, missing from,
     or edited in the candidate's catalog is an error.
+
+    `authorized_substitutions`, when given, is the exact set of lead-instructor swaps a
+    REPAIR is authorized to make. Each one is re-derived against the activity's own
+    subject requirement here, so an unauthorized replacement is rejected even if the
+    proposal claims it was approved. With no substitutions the previous rule stands
+    unchanged: a repair may not alter any activity definition.
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -638,6 +1156,14 @@ def validate_schedule(
         catalog_additions=catalog_additions,
         errors=errors,
     )
+    _check_institution_configuration_preserved(
+        baseline_state=baseline_state,
+        candidate_state=candidate_state,
+        operation=operation,
+        errors=errors,
+    )
+    _check_subject_requirement_references(candidate_state, errors)
+    errors.extend(workload_violations(candidate_state.people, candidate_state.activities))
 
     blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
         extra_unavailability
@@ -824,8 +1350,39 @@ def validate_schedule(
                     f"section '{group.name}' (size {group.size}) for '{activity.id}'."
                 )
 
-        # Slot-by-slot availability, Jummah break, and overlap checks.
-        jummah_violation_reported = False
+        # Institution working week, daily operating window, and declared break windows.
+        # These are re-derived here from the state's own profile with no reference to the
+        # solver, so a schedule that violates the institution's configuration is caught
+        # even if the solver were buggy or stubbed.
+        profile = candidate_state.profile
+        if not profile.is_working_day(assignment.day):
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) is scheduled on "
+                f"{assignment.day.value}, which is not a working day for "
+                f"'{profile.name}' (working week: "
+                f"{'/'.join(d.value for d in profile.working_days)})."
+            )
+        if (
+            assignment.start_slot < profile.day_start_slot
+            or assignment.end_slot > profile.day_end_slot
+        ):
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) falls outside the daily "
+                f"operating window of '{profile.name}': slots "
+                f"[{assignment.start_slot}, {assignment.end_slot}) are not inside "
+                f"[{profile.day_start_slot}, {profile.day_end_slot})."
+            )
+        blocking_break = profile.blocking_break(
+            assignment.day, assignment.start_slot, assignment.end_slot
+        )
+        if blocking_break is not None:
+            errors.append(
+                f"Activity '{activity.id}' ({activity.title}) overlaps the "
+                f"{blocking_break.name} ({blocking_break.day.value} "
+                f"{blocking_break.clock_label()}), where no activity may be scheduled."
+            )
+
+        # Slot-by-slot availability and overlap checks.
         person_avail_reported: set[str] = set()
         person_overlap_reported: set[str] = set()
         group_avail_violation_reported = False
@@ -833,14 +1390,6 @@ def validate_schedule(
         add_avail_reported: set[str] = set()
 
         for slot in range(assignment.start_slot, assignment.end_slot):
-            if assignment.day == JUMMA_BREAK_DAY and slot in JUMMA_BREAK_SLOTS:
-                if not jummah_violation_reported:
-                    errors.append(
-                        f"Activity '{activity.id}' ({activity.title}) overlaps the Friday "
-                        "13:00-14:30 Jummah prayer break (slots 10, 11, 12)."
-                    )
-                    jummah_violation_reported = True
-
             day_slot = (assignment.day, slot)
 
             # person_availability_respected / visiting_faculty_availability_respected /
@@ -967,6 +1516,8 @@ def validate_schedule(
         ),
         required_days_by_activity=required_days_by_activity,
         required_start_slots_by_activity=required_start_slots_by_activity,
+        authorized_substitutions=authorized_substitutions,
+        blocked_people=blocked_people,
         errors=errors,
         warnings=warnings,
     )

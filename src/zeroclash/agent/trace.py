@@ -47,6 +47,7 @@ class ToolExecutionRecord(BaseModel):
     idempotent_replay: bool = False
     solver_status: str | None = None
     validation_passed: bool | None = None
+    teacher_changes: list[dict[str, Any]] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -91,6 +92,9 @@ class AgentExecutionTrace(BaseModel):
     recovery_events: list[str] = Field(default_factory=list)
     used_stateless_fallback: bool = False
     clarification_requested: bool = False
+    completion_check_count: int = 0
+    incomplete_workflow_steps: list[str] = Field(default_factory=list)
+    teacher_changes: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AgentTurnResult(BaseModel):

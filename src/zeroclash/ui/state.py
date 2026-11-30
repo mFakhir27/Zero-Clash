@@ -108,7 +108,9 @@ def get_active_schedule_state() -> ScheduleState:
     return repo.get_active_schedule()
 
 
-def dispatch_agent_prompt(prompt_text: str) -> AgentTurnResult:
+def dispatch_agent_prompt(
+    prompt_text: str, *, allow_workspace_replace_authorized: bool = False
+) -> AgentTurnResult:
     """Execute one user prompt through ZeroClashAgentRuntime and record plain chat + trace."""
     cleaned = prompt_text.strip()
     runtime: ZeroClashAgentRuntime = st.session_state["zc_runtime"]
@@ -124,6 +126,7 @@ def dispatch_agent_prompt(prompt_text: str) -> AgentTurnResult:
         session=agent_session,
         execution_mode=execution_mode,
         allow_move_others_authorized=allow_move_authorized,
+        allow_workspace_replace_authorized=allow_workspace_replace_authorized,
     )
     # Render assistant_message plainly without gating UI behavior on status="clarification_needed".
     st.session_state["zc_chat_messages"].append(

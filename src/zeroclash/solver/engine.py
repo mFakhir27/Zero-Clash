@@ -6,6 +6,7 @@ Completely independent of Streamlit, Gemini, and Firestore.
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -21,14 +22,12 @@ from zeroclash.domain.disruption import (
 from zeroclash.domain.exceptions import EntityNotFoundError, ScheduleValidationError
 from zeroclash.domain.models import (
     DAY_ORDER,
-    DEFAULT_INSTITUTION_TIMEZONE,
-    JUMMA_BREAK_DAY,
-    JUMMA_BREAK_SLOTS,
     SLOTS_PER_DAY,
     Activity,
     Assignment,
     DayOfWeek,
     Group,
+    InstitutionProfile,
     OperationType,
     Person,
     Resource,
@@ -36,6 +35,7 @@ from zeroclash.domain.models import (
     activity_instructor_ids,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
+    workload_violations,
 )
 from zeroclash.domain.requests import RepairScheduleRequest
 from zeroclash.solver.status import (
@@ -57,12 +57,20 @@ WEIGHT_PREFERRED_PRIMARY_RESOURCE = 12
 WEIGHT_PREFERRED_ADDITIONAL_RESOURCE = 12
 WEIGHT_TARGET_STABILITY = 1
 
+# Stage 2 penalties for repeated weekly sessions of one subject for one group, applied per
+# pair of sessions. The same-day penalty outweighs the largest day-dependent preference
+# bonus (activity day + instructor day + instructor window = 21), so a shared preferred
+# day does not pile every session onto it.
+PENALTY_REPEAT_SAME_DAY = 25
+PENALTY_REPEAT_BACK_TO_BACK = 15
+
 
 @dataclass
 class _ActivityVars:
     activity: Activity
     day_var: cp_model.IntVar
     start_var: cp_model.IntVar
+    week_start_var: cp_model.IntVar
     primary_bools: dict[str, cp_model.IntVar]
     additional_bools: list[dict[str, cp_model.IntVar]]
     valid_day_start_pairs: list[tuple[int, int]]
@@ -76,16 +84,20 @@ class _BuiltModel:
     moved_vars: dict[str, cp_model.IntVar]
     time_pref_vars: dict[str, cp_model.IntVar]
     resource_pref_terms: list[cp_model.IntVar]
+    repeat_penalty_terms: list[cp_model.LinearExpr]
     target_stability_term: cp_model.IntVar | None = None
 
 
 def _validate_timezone_state(state: ScheduleState) -> None:
-    """Verify institutional timezone matches Asia/Karachi and loads cleanly via ZoneInfo."""
-    if state.timezone != DEFAULT_INSTITUTION_TIMEZONE:
+    """Verify the schedule timezone matches the institution profile and loads cleanly.
+
+    The default Pakistani profile declares Asia/Karachi, so behavior for it is unchanged.
+    """
+    if state.timezone != state.profile.timezone:
         raise ScheduleValidationError(
             [
-                f"Institution timezone must be '{DEFAULT_INSTITUTION_TIMEZONE}', "
-                f"got '{state.timezone}'."
+                f"Institution timezone must be '{state.profile.timezone}' (the "
+                f"institution profile's configured timezone), got '{state.timezone}'."
             ]
         )
     try:
@@ -185,6 +197,7 @@ def _compute_valid_day_start_pairs(
     group: Group,
     person_avail: set[tuple[DayOfWeek, int]],
     group_avail: set[tuple[DayOfWeek, int]],
+    profile: InstitutionProfile,
     required_days: set[DayOfWeek] | None = None,
     required_start_slots: set[int] | None = None,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
@@ -223,6 +236,10 @@ def _compute_valid_day_start_pairs(
     act_pref_starts = set(activity.preferred_start_slots)
 
     for day_idx, day in enumerate(DAY_ORDER):
+        # Hard institution working week: a day the institution does not operate on is
+        # not schedulable at all.
+        if not profile.is_working_day(day):
+            continue
         if required_days is not None and day not in required_days:
             continue
         for start_slot in range(0, SLOTS_PER_DAY - activity.duration_slots + 1):
@@ -231,8 +248,10 @@ def _compute_valid_day_start_pairs(
             end_slot = start_slot + activity.duration_slots
             slots_range = range(start_slot, end_slot)
 
-            # Hard Friday Jummah break (13:00-14:30 -> slots 10, 11, 12).
-            if day == JUMMA_BREAK_DAY and any(s in JUMMA_BREAK_SLOTS for s in slots_range):
+            # Hard institution operating window and every declared break window
+            # (the default Pakistani profile declares the Friday 13:00-14:30 Jummah
+            # prayer break, so this is identical to the previous behavior for it).
+            if not profile.permits_placement(day, start_slot, activity.duration_slots):
                 continue
 
             if not all((day, s) in person_avail and (day, s) in group_avail for s in slots_range):
@@ -256,15 +275,49 @@ def _compute_valid_day_start_pairs(
     return valid_pairs, pref_table
 
 
-def _jummah_forbidden_pairs(duration_slots: int) -> list[tuple[int, int]]:
-    """Return all (FRI, start_slot) pairs whose duration intersects Friday slots 10, 11, 12."""
-    fri_idx = DAY_TO_INDEX[JUMMA_BREAK_DAY]
+def _working_day_indices(profile: InstitutionProfile) -> list[int]:
+    """Return the canonical day indices the institution actually operates on."""
+    return sorted(DAY_TO_INDEX[day] for day in profile.working_days)
+
+
+def _profile_forbidden_pairs(
+    profile: InstitutionProfile, duration_slots: int
+) -> list[tuple[int, int]]:
+    """Return every (day_idx, start_slot) pair the institution profile forbids outright.
+
+    This covers starts outside the daily operating window and any placement
+    intersecting a declared break window. It is stated to CP-SAT as an explicit
+    forbidden-assignment table in ADDITION to the allowed-assignment table, so a
+    profile violation is impossible even if the allowed table were ever widened.
+
+    Non-working days are excluded from `day_var`'s domain outright rather than listed
+    here, which keeps the search space of a five-day institution exactly as small as it
+    was before Saturday existed.
+    """
     forbidden: list[tuple[int, int]] = []
-    for start_slot in range(SLOTS_PER_DAY):
-        end_slot = start_slot + duration_slots
-        if any(s in JUMMA_BREAK_SLOTS for s in range(start_slot, end_slot)):
-            forbidden.append((fri_idx, start_slot))
+    for day_idx in _working_day_indices(profile):
+        day = DAY_ORDER[day_idx]
+        for start_slot in range(SLOTS_PER_DAY):
+            if not profile.permits_placement(day, start_slot, duration_slots):
+                forbidden.append((day_idx, start_slot))
     return forbidden
+
+
+def _institution_policy_label(profile: InstitutionProfile) -> str:
+    """Describe the institution's own time policy for an infeasibility explanation."""
+    parts = [
+        f"the {'/'.join(d.value for d in profile.working_days)} working week",
+        (
+            f"the {profile.day_start_slot}-{profile.day_end_slot} daily operating "
+            "window (slot indices)"
+        ),
+    ]
+    if profile.breaks:
+        parts.append(
+            "the break window(s) "
+            + ", ".join(f"{b.name} on {b.day.value}" for b in profile.breaks)
+        )
+    return ", ".join(parts)
 
 
 def _build_unchanged_var(
@@ -314,6 +367,45 @@ def _build_unchanged_var(
     return unchanged
 
 
+def _build_repeat_session_penalties(
+    model: cp_model.CpModel,
+    activity_vars: Mapping[str, _ActivityVars],
+) -> list[cp_model.LinearExpr]:
+    """Create SOFT penalty terms for clustered sessions of the same subject and group.
+
+    Sessions are matched by (group_id, subject_requirement_id), never by title; an
+    activity without a subject requirement is never matched. Penalizing every same-day
+    pair spreads sessions as evenly as the hard constraints allow.
+
+    Each indicator is only forced to 1 when its condition holds. That is sufficient
+    because the objective penalizes it, and it adds no hard constraint on placement.
+    """
+    sessions_by_subject: dict[tuple[str, str], list[_ActivityVars]] = defaultdict(list)
+    for avars in activity_vars.values():
+        requirement_id = avars.activity.subject_requirement_id
+        if requirement_id is not None:
+            sessions_by_subject[(avars.activity.group_id, requirement_id)].append(avars)
+
+    terms: list[cp_model.LinearExpr] = []
+    for sessions in sessions_by_subject.values():
+        for first, second in combinations(sessions, 2):
+            pair = f"{first.activity.id}_{second.activity.id}"
+
+            same_day = model.NewBoolVar(f"repeat_same_day_{pair}")
+            model.Add(first.day_var != second.day_var).OnlyEnforceIf(same_day.Not())
+            terms.append(same_day * PENALTY_REPEAT_SAME_DAY)
+
+            # SLOT_STRIDE leaves a gap between days, so equality implies the same day.
+            back_to_back = model.NewBoolVar(f"repeat_adjacent_{pair}")
+            for earlier, later in ((first, second), (second, first)):
+                model.Add(
+                    earlier.week_start_var + earlier.activity.duration_slots
+                    != later.week_start_var
+                ).OnlyEnforceIf(back_to_back.Not())
+            terms.append(back_to_back * PENALTY_REPEAT_BACK_TO_BACK)
+    return terms
+
+
 def _build_cp_model(
     state: ScheduleState,
     people_by_id: Mapping[str, Person],
@@ -329,6 +421,8 @@ def _build_cp_model(
     required_start_slots_map: Mapping[str, set[int]] | None = None,
 ) -> tuple[_BuiltModel | None, str | None]:
     """Construct a fresh CP-SAT model encoding all hard constraints and move indicators."""
+    profile = state.profile
+    working_day_indices = _working_day_indices(profile)
     model = cp_model.CpModel()
     activity_vars: dict[str, _ActivityVars] = {}
     moved_vars: dict[str, cp_model.IntVar] = {}
@@ -386,6 +480,7 @@ def _build_cp_model(
             group=group,
             person_avail=simultaneous_person_avail,
             group_avail=group_avail_map[group.id],
+            profile=profile,
             required_days=req_days,
             required_start_slots=req_slots,
         )
@@ -399,30 +494,36 @@ def _build_cp_model(
                     + ") simultaneously"
                 )
             )
+            policy_label = _institution_policy_label(profile)
             if req_days or req_slots:
                 return None, (
                     "No feasible day/time window satisfies the explicit required "
                     f"day(s) {sorted(d.value for d in req_days) if req_days else 'any'} "
                     f"and/or start slot(s) {sorted(req_slots) if req_slots else 'any'} "
                     f"given the availability of {instructor_label}, the student group, "
-                    f"and Jummah break constraints for activity '{activity.id}'."
+                    f"and {policy_label} for activity '{activity.id}'."
                 )
             return None, (
                 "No feasible day/time window respects the availability of "
-                f"{instructor_label}, the student group, and the Jummah break "
+                f"{instructor_label}, the student group, and {policy_label} "
                 f"for activity '{activity.id}'."
             )
 
-        day_var = model.NewIntVar(0, len(DAY_ORDER) - 1, f"day_{activity.id}")
+        # day_var ranges over the institution's working days only: a non-working day is
+        # not merely forbidden, it is absent from the domain.
+        day_var = model.NewIntVarFromDomain(
+            cp_model.Domain.FromValues(working_day_indices), f"day_{activity.id}"
+        )
         start_var = model.NewIntVar(0, SLOTS_PER_DAY - 1, f"start_{activity.id}")
 
         # Explicit daily bound: start_slot + duration_slots <= 20.
         model.Add(start_var + activity.duration_slots <= SLOTS_PER_DAY)
 
-        # Explicit Friday Jummah break forbidden assignments.
-        jummah_pairs = _jummah_forbidden_pairs(activity.duration_slots)
-        if jummah_pairs:
-            model.AddForbiddenAssignments([day_var, start_var], jummah_pairs)
+        # Explicit institution working-week, operating-window, and break forbidden
+        # assignments.
+        forbidden_pairs = _profile_forbidden_pairs(profile, activity.duration_slots)
+        if forbidden_pairs:
+            model.AddForbiddenAssignments([day_var, start_var], forbidden_pairs)
 
         model.AddAllowedAssignments([day_var, start_var], valid_pairs)
 
@@ -432,7 +533,7 @@ def _build_cp_model(
         time_pref_vars[activity.id] = time_pref_var
 
         week_start = model.NewIntVar(
-            0, len(DAY_ORDER) * SLOT_STRIDE - 1, f"wstart_{activity.id}"
+            0, (max(working_day_indices) + 1) * SLOT_STRIDE - 1, f"wstart_{activity.id}"
         )
         model.Add(week_start == day_var * SLOT_STRIDE + start_var)
 
@@ -537,6 +638,7 @@ def _build_cp_model(
             activity=activity,
             day_var=day_var,
             start_var=start_var,
+            week_start_var=week_start,
             primary_bools=primary_bools,
             additional_bools=additional_bools,
             valid_day_start_pairs=valid_pairs,
@@ -627,6 +729,7 @@ def _build_cp_model(
             moved_vars=moved_vars,
             time_pref_vars=time_pref_vars,
             resource_pref_terms=resource_pref_terms,
+            repeat_penalty_terms=_build_repeat_session_penalties(model, activity_vars),
             target_stability_term=target_stability_term,
         ),
         None,
@@ -804,6 +907,19 @@ def solve_schedule(
         if activity.group_id not in groups_by_id:
             raise EntityNotFoundError("group", activity.group_id)
 
+    # Instructor assignments are fixed inputs to this model, so a recorded weekly limit
+    # is decided by arithmetic: no placement of these classes could satisfy it.
+    overloaded = workload_violations(state.people, state.activities)
+    if overloaded:
+        return SolverResult(
+            status=SolverOutcomeStatus.INFEASIBLE,
+            assignments=[],
+            affected_activity_ids=sorted(affected_ids),
+            moved_activity_ids=[],
+            solve_time_ms=(time.perf_counter() - wall_start) * 1000.0,
+            message=" ".join(overloaded),
+        )
+
     blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
         extra_unavailability
     )
@@ -903,6 +1019,7 @@ def solve_schedule(
     pref_expr = sum(built2.time_pref_vars.values()) + sum(built2.resource_pref_terms)
     if built2.target_stability_term is not None:
         pref_expr = pref_expr + built2.target_stability_term * WEIGHT_TARGET_STABILITY
+    pref_expr = pref_expr - sum(built2.repeat_penalty_terms)
     if stage1_status == SolverOutcomeStatus.FEASIBLE and built2.moved_vars:
         built2.model.Maximize(pref_expr - 1000 * sum(built2.moved_vars.values()))
     else:

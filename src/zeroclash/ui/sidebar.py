@@ -4,11 +4,15 @@ import html
 
 import streamlit as st
 
-from zeroclash.data import DEPARTMENT_NAME, INSTITUTION_NAME, build_cs_department_seed
+from zeroclash.data import build_cs_department_seed
 from zeroclash.domain import ScheduleState
 from zeroclash.repository import LocalJsonRepository
 from zeroclash.ui.state import sync_pending_proposal
-from zeroclash.ui.view_models import QUICK_DEMO_PROMPTS, DiagnosticSummary
+from zeroclash.ui.view_models import (
+    QUICK_DEMO_PROMPTS,
+    DiagnosticSummary,
+    is_demo_workspace,
+)
 
 
 def render_sidebar(
@@ -32,7 +36,7 @@ def render_sidebar(
             f"""
             <div class="zc-dept-card">
                 <div class="zc-dept-header">
-                    <span>BSCS CompSci</span>
+                    <span>{esc(active_state.profile.name)}</span>
                     <span class="zc-pill zc-pill-blue">Rev #{active_state.revision_number}</span>
                 </div>
                 <div class="zc-dept-sub">
@@ -125,10 +129,13 @@ def render_sidebar(
         # Explicit two-step confirmation for Reset to Seed Schedule (Safeguard #6)
         if not st.session_state.get("zc_confirm_reset_seed", False):
             if st.button(
-                "Reset to Seed Schedule",
+                "Reset to Seed Schedule" if is_demo_workspace(active_state) else "Load CS Demo",
                 key="btn_req_reset_seed",
                 width="stretch",
-                help="Restores the baseline 10-activity Pakistani BSCS demonstration schedule at Revision #1.",
+                help=(
+                    "Loads the 10-activity BSCS demonstration schedule at Revision #1. If another "
+                    "institution is active, it is backed up to a file first."
+                ),
             ):
                 st.session_state["zc_confirm_reset_seed"] = True
                 st.session_state["zc_confirm_clear_catalog"] = False
@@ -136,6 +143,8 @@ def render_sidebar(
         else:
             st.warning(
                 "Reset active schedule back to Revision #1 baseline BSCS seed and mark pending proposals STALE?"
+                if is_demo_workspace(active_state)
+                else f"Replace '{active_state.profile.name}' with the BSCS demo? A backup is saved first."
             )
             r1, r2 = st.columns(2)
             with r1:
@@ -166,8 +175,10 @@ def render_sidebar(
                     st.rerun()
 
         st.divider()
-        st.markdown("**QUICK DEMO PROMPTS**")
-        for demo in QUICK_DEMO_PROMPTS:
+        demos = QUICK_DEMO_PROMPTS if is_demo_workspace(active_state) else ()
+        if demos:
+            st.markdown("**QUICK DEMO PROMPTS**")
+        for demo in demos:
             if st.button(
                 demo.button_label,
                 key=f"btn_{demo.key}",
@@ -178,4 +189,8 @@ def render_sidebar(
                 st.rerun()
 
         st.divider()
-        st.caption(f"**{DEPARTMENT_NAME}**\n\n{INSTITUTION_NAME}\n\nTimezone: `{active_state.timezone}`")
+        st.caption(
+            f"**{active_state.profile.name}**\n\n"
+            f"{active_state.profile.institution_type.value.title()}\n\n"
+            f"Timezone: `{active_state.timezone}`"
+        )

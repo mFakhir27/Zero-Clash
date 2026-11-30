@@ -21,8 +21,8 @@ from zeroclash.config import AgentExecutionMode
 from zeroclash.data import DEPARTMENT_NAME, INSTITUTION_NAME
 from zeroclash.domain import (
     DAY_ORDER,
-    JUMMA_BREAK_DAY,
-    JUMMA_BREAK_SLOTS,
+    JUMMA_BREAK_NAME,
+    InstitutionProfile,
     SLOTS_PER_DAY,
     Activity,
     Assignment,
@@ -47,7 +47,33 @@ DAY_DISPLAY_NAMES: dict[DayOfWeek, str] = {
     DayOfWeek.WED: "Wednesday",
     DayOfWeek.THU: "Thursday",
     DayOfWeek.FRI: "Friday",
+    DayOfWeek.SAT: "Saturday",
 }
+
+
+def working_day_values(profile: InstitutionProfile) -> list[str]:
+    """Return the institution's working-day codes for UI day pickers.
+
+    Every day control in the interface is built from this, so an administrator can
+    never pick a day the institution does not operate on, and a six-day college is
+    offered Saturday while a five-day university is not.
+    """
+    return [day.value for day in profile.working_days]
+
+
+def working_week_label(profile: InstitutionProfile) -> str:
+    """Return a short label describing the institution's working week, e.g. 'MON-SAT'."""
+    days = profile.working_days
+    if not days:
+        return "no working days configured"
+    if len(days) == 1:
+        return days[0].value
+    contiguous = [d for d in DAY_ORDER if d in set(days)]
+    first_idx = DAY_ORDER.index(contiguous[0])
+    last_idx = DAY_ORDER.index(contiguous[-1])
+    if last_idx - first_idx + 1 == len(contiguous):
+        return f"{contiguous[0].value}-{contiguous[-1].value}"
+    return "/".join(d.value for d in contiguous)
 
 
 @dataclass(frozen=True)
@@ -436,8 +462,14 @@ def build_timetable_grid(
     selected_days: Sequence[DayOfWeek] | None = None,
     min_room_capacity: int = 0,
 ) -> list[DayColumnView]:
-    """Build ordered Mon-Fri timetable columns with Friday Jummah break and staged overlays."""
-    days_to_render = list(selected_days) if selected_days else list(DAY_ORDER)
+    """Build ordered timetable columns for the institution's working week.
+
+    Columns follow `state.profile.working_days`, so a six-day college shows Saturday
+    and a five-day university does not. Every break window the institution profile
+    declares is rendered as a non-schedulable card on its day, so the grid can never
+    advertise a break the solver and validator are not enforcing.
+    """
+    days_to_render = list(selected_days) if selected_days else list(state.profile.working_days)
     people_by_id = {p.id: p for p in state.people}
     groups_by_id = {g.id: g for g in state.groups}
     resources_by_id = {r.id: r for r in state.resources}
@@ -580,21 +612,29 @@ def build_timetable_grid(
                 )
             )
 
-    # Always insert the mandatory Friday 13:00-14:30 Jummah Prayer Break card on Friday.
-    jummah_start = min(JUMMA_BREAK_SLOTS)
-    jummah_end = max(JUMMA_BREAK_SLOTS) + 1
-    cards_by_day[JUMMA_BREAK_DAY].append(
-        TimetableCardView(
-            kind="jummah",
-            day=JUMMA_BREAK_DAY,
-            start_slot=jummah_start,
-            end_slot=jummah_end,
-            time_range=f"{format_slot_time(jummah_start)} - {format_slot_time(jummah_end)}",
-            title="Jummah Prayer Break",
-            badge_text="ZERO SCHEDULING PERMITTED",
-            badge_tone="green",
+    # Insert one non-schedulable card per break window the institution profile declares.
+    # The default Pakistani profile declares exactly the Friday 13:00-14:30 Jummah
+    # prayer break, so this renders identically to before for the existing seed.
+    for break_window in state.profile.breaks:
+        cards_by_day[break_window.day].append(
+            TimetableCardView(
+                kind="jummah",
+                day=break_window.day,
+                start_slot=break_window.start_slot,
+                end_slot=break_window.end_slot,
+                time_range=(
+                    f"{format_slot_time(break_window.start_slot)} - "
+                    f"{format_slot_time(break_window.end_slot)}"
+                ),
+                title=(
+                    "Jummah Prayer Break"
+                    if break_window.name == JUMMA_BREAK_NAME
+                    else break_window.name
+                ),
+                badge_text="ZERO SCHEDULING PERMITTED",
+                badge_tone="green",
+            )
         )
-    )
 
     columns: list[DayColumnView] = []
     for day in days_to_render:
@@ -904,13 +944,25 @@ def export_printable_timetable_html(state: ScheduleState) -> str:
 </style>
 </head>
 <body>
-  <h1>{esc(INSTITUTION_NAME)} — {esc(DEPARTMENT_NAME)}</h1>
+  <h1>{esc(_export_heading(state))}</h1>
   <div class="sub">Revision #{state.revision_number} · Timezone: {esc(state.timezone)} · Updated: {esc(updated_str)} · Scheduled: {len(state.assignments)}/{len(state.activities)}</div>
   <table><tr>{"".join(col_html_parts)}</tr></table>
   {unscheduled_section}
 </body>
 </html>
 """
+
+
+def is_demo_workspace(state: ScheduleState) -> bool:
+    """Return True for the shipped CS department demonstration workspace."""
+    return not state.subject_requirements and state.profile == InstitutionProfile()
+
+
+def _export_heading(state: ScheduleState) -> str:
+    """Return the printable heading for the active institution."""
+    if is_demo_workspace(state):
+        return f"{INSTITUTION_NAME} — {DEPARTMENT_NAME}"
+    return state.profile.name
 
 
 def build_slot_options() -> list[tuple[int, str]]:
