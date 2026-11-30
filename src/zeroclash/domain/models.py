@@ -409,6 +409,59 @@ class ScheduleState(BaseModel):
         return self
 
 
+def institution_default_operating_windows() -> list[TimeWindow]:
+    """Return the institution's configured operating window: Mon-Fri 08:00-18:00,
+    excluding the department-wide Friday 13:00-14:30 Jummah prayer break.
+
+    This is the ONLY sanctioned default availability in the system and it is defined
+    exactly once, here. It is never applied to a new person or group automatically:
+    a caller must opt in explicitly, so missing availability is always either a
+    deliberate institutional choice or a question put back to the user.
+    """
+    windows: list[TimeWindow] = []
+    jummah_start = min(JUMMA_BREAK_SLOTS)
+    jummah_end = max(JUMMA_BREAK_SLOTS) + 1
+    for day in DAY_ORDER:
+        if day != JUMMA_BREAK_DAY:
+            windows.append(TimeWindow(day=day, start_slot=0, end_slot=SLOTS_PER_DAY))
+            continue
+        windows.append(TimeWindow(day=day, start_slot=0, end_slot=jummah_start))
+        windows.append(TimeWindow(day=day, start_slot=jummah_end, end_slot=SLOTS_PER_DAY))
+    return windows
+
+
+class CatalogAdditions(BaseModel):
+    """The new catalog records a single proposal is authorized to introduce.
+
+    These are fully validated domain models, never drafts: Python has already
+    resolved every client_ref and generated every stable ID by the time a
+    CatalogAdditions is built. It is persisted on the proposal and fingerprinted,
+    so the independent validator and the repository can both confirm the candidate
+    state adds exactly these records and nothing else.
+
+    Resources are deliberately absent. A proposal may introduce instructors and
+    student groups; it may never invent rooms or equipment.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    people: list[Person] = Field(default_factory=list)
+    groups: list[Group] = Field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        """Return True when this proposal introduces no new catalog records."""
+        return not self.people and not self.groups
+
+    def person_ids(self) -> set[str]:
+        """Return the IDs of every newly introduced person."""
+        return {person.id for person in self.people}
+
+    def group_ids(self) -> set[str]:
+        """Return the IDs of every newly introduced student group."""
+        return {group.id for group in self.groups}
+
+
 class ScheduleDiffItem(BaseModel):
     """Human-readable change record for a single activity in a proposal."""
 
@@ -447,6 +500,7 @@ class ScheduleProposal(BaseModel):
     affected_activity_ids: list[str] = Field(default_factory=list)
     repair_context: RepairProposalContext | None = Field(default=None)
     generation_context: GenerationProposalContext | None = Field(default=None)
+    catalog_additions: CatalogAdditions | None = Field(default=None)
     solver_status: str = Field(min_length=1)
     solver_message: str = ""
     solve_time_ms: float = 0.0
@@ -493,7 +547,7 @@ class ChangeHistoryEntry(BaseModel):
 
     revision_number: int = Field(ge=1)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    operation: OperationType | Literal["SEED", "RESET"]
+    operation: OperationType | Literal["SEED", "RESET", "MIGRATE"]
     actor: str = Field(default="system", min_length=1)
     summary: str = Field(min_length=1)
     proposal_id: str | None = None
@@ -624,6 +678,11 @@ def compute_repair_context_fingerprint(context: RepairProposalContext) -> str:
 def compute_generation_context_fingerprint(context: GenerationProposalContext) -> str:
     """Return a deterministic SHA-256 hex fingerprint of a serialized GenerationProposalContext."""
     return _compute_canonical_model_hash(context)
+
+
+def compute_catalog_additions_fingerprint(additions: CatalogAdditions) -> str:
+    """Return a deterministic SHA-256 hex fingerprint of a serialized CatalogAdditions."""
+    return _compute_canonical_model_hash(additions)
 
 
 def verify_sha256_fingerprint(stored_hash: str | None, expected_hash: str) -> bool:

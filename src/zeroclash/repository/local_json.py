@@ -1,6 +1,7 @@
 """Local JSON file repository supporting development without Google Cloud credentials."""
 
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -19,6 +20,7 @@ from zeroclash.domain.models import (
     ProposalStatus,
     ScheduleProposal,
     ScheduleState,
+    compute_catalog_additions_fingerprint,
     compute_generation_context_fingerprint,
     compute_repair_context_fingerprint,
     compute_schedule_state_fingerprint,
@@ -27,9 +29,23 @@ from zeroclash.domain.models import (
 from zeroclash.repository.base import ScheduleRepository
 
 
-class _LocalStoreDocument(BaseModel):
-    """On-disk JSON structure storing active schedule, proposals, and change history."""
+# Schema history:
+#   1 - original: activities had a single `person_id`.
+#   2 - adds `Activity.co_person_ids` (co-teaching) and proposal `catalog_additions`.
+CURRENT_SCHEMA_VERSION = 2
+LEGACY_SCHEMA_VERSION = 1
 
+
+class _LocalStoreDocument(BaseModel):
+    """On-disk JSON structure storing active schedule, proposals, and change history.
+
+    `schema_version` is absent from records written before co-teaching support, so it
+    defaults to the legacy version. Nothing in the read path ever rewrites it: only
+    `migrate_if_needed()` advances a stored record, and only after it has detected the
+    original version from the raw JSON.
+    """
+
+    schema_version: int = Field(default=LEGACY_SCHEMA_VERSION, ge=1)
     active_schedule: ScheduleState
     proposals: dict[str, ScheduleProposal] = Field(default_factory=dict)
     history: list[ChangeHistoryEntry] = Field(default_factory=list)
@@ -42,14 +58,91 @@ class LocalJsonRepository(ScheduleRepository):
         self.file_path = Path(file_path)
         self._lock = threading.RLock()
 
+    def _has_stored_document(self) -> bool:
+        """Return True when a non-empty store file exists on disk."""
+        return self.file_path.exists() and bool(
+            self.file_path.read_text(encoding="utf-8").strip()
+        )
+
+    def read_raw_schema_version(self) -> int:
+        """Detect the stored schema version from the RAW JSON, without model validation.
+
+        This is deliberately independent of `_read_store()`: Pydantic normalization fills
+        new fields with their defaults (an old activity gains an empty `co_person_ids`),
+        which would otherwise make a legacy record indistinguishable from a current one.
+        A record with no `schema_version` key is a legacy record. An absent or empty file
+        has nothing to migrate and reports the current version.
+        """
+        if not self._has_stored_document():
+            return CURRENT_SCHEMA_VERSION
+        try:
+            raw_document = json.loads(self.file_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return LEGACY_SCHEMA_VERSION
+        if not isinstance(raw_document, dict):
+            return LEGACY_SCHEMA_VERSION
+        raw_version = raw_document.get("schema_version", LEGACY_SCHEMA_VERSION)
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            return LEGACY_SCHEMA_VERSION
+        return raw_version if raw_version >= 1 else LEGACY_SCHEMA_VERSION
+
     def _read_store(self) -> _LocalStoreDocument:
-        """Load and validate the JSON store from disk."""
+        """Load and validate the JSON store from disk.
+
+        Read-only: a legacy record is normalized in memory (old activities gain an empty
+        `co_person_ids`) but its stored `schema_version` is never advanced here.
+        """
         if not self.file_path.exists():
             raise EntityNotFoundError("schedule_store", str(self.file_path))
         raw_text = self.file_path.read_text(encoding="utf-8")
         if not raw_text.strip():
             raise EntityNotFoundError("schedule_store", str(self.file_path))
         return _LocalStoreDocument.model_validate_json(raw_text)
+
+    def migrate_if_needed(self) -> int:
+        """Upgrade a legacy stored record to the current schema, idempotently.
+
+        Active schedule data is left exactly as it was. Any PENDING proposal is marked
+        STALE, because its `validated_state_hash` was computed over the pre-migration
+        canonical JSON and can no longer match: failing closed with a recorded reason is
+        safer and clearer than letting it fail later as an opaque integrity error. Exactly
+        one MIGRATE audit entry is appended, and the upgraded document is written
+        atomically. Returns the number of pending proposals invalidated.
+        """
+        with self._lock:
+            stored_version = self.read_raw_schema_version()
+            if stored_version >= CURRENT_SCHEMA_VERSION:
+                return 0
+
+            document = self._read_store()
+            now = datetime.now(timezone.utc)
+            invalidated = 0
+            for proposal_id, proposal in list(document.proposals.items()):
+                if proposal.status == ProposalStatus.PENDING:
+                    document.proposals[proposal_id] = proposal.model_copy(
+                        update={"status": ProposalStatus.STALE, "resolved_at": now}
+                    )
+                    invalidated += 1
+
+            document.schema_version = CURRENT_SCHEMA_VERSION
+            document.history.append(
+                ChangeHistoryEntry(
+                    revision_number=document.active_schedule.revision_number,
+                    timestamp=now,
+                    operation="MIGRATE",
+                    actor="system",
+                    summary=(
+                        f"Migrated local schedule store from schema v{stored_version} to "
+                        f"v{CURRENT_SCHEMA_VERSION} (co-instructor support). Active schedule "
+                        f"data unchanged; {invalidated} pre-migration pending proposal(s) "
+                        "invalidated because their integrity fingerprints predate the "
+                        "schema change."
+                    ),
+                    moved_activity_ids=[],
+                )
+            )
+            self._write_store_atomic(document)
+            return invalidated
 
     def _write_store_atomic(self, document: _LocalStoreDocument) -> None:
         """Write JSON safely via a same-directory temporary file and atomic replace."""
@@ -73,9 +166,15 @@ class LocalJsonRepository(ScheduleRepository):
             raise
 
     def initialize_if_empty(self, seed_state: ScheduleState) -> ScheduleState:
-        """Initialize the local JSON store from seed_state only if missing or empty."""
+        """Initialize the local JSON store from seed_state only if missing or empty.
+
+        An existing store is migrated to the current schema first, so a record written
+        before co-teaching support is upgraded exactly once, at startup, rather than
+        failing later with an opaque fingerprint error.
+        """
         with self._lock:
-            if self.file_path.exists() and self.file_path.read_text(encoding="utf-8").strip():
+            if self._has_stored_document():
+                self.migrate_if_needed()
                 return self._read_store().active_schedule.model_copy(deep=True)
 
             initial_state = seed_state.model_copy(
@@ -83,6 +182,7 @@ class LocalJsonRepository(ScheduleRepository):
                 update={"revision_number": 1, "updated_at": datetime.now(timezone.utc)},
             )
             doc = _LocalStoreDocument(
+                schema_version=CURRENT_SCHEMA_VERSION,
                 active_schedule=initial_state,
                 proposals={},
                 history=[
@@ -104,12 +204,18 @@ class LocalJsonRepository(ScheduleRepository):
         seed_state: ScheduleState,
         actor: str = "human",
     ) -> ScheduleState:
-        """Reset active schedule to revision 1, mark pending proposals stale, and record reset."""
+        """Reset active schedule to revision 1, mark pending proposals stale, and record reset.
+
+        The change history is append-only: resetting the schedule records a RESET entry
+        and never destroys the audit trail that preceded it.
+        """
         with self._lock:
             now = datetime.now(timezone.utc)
             existing_proposals: dict[str, ScheduleProposal] = {}
-            if self.file_path.exists() and self.file_path.read_text(encoding="utf-8").strip():
+            existing_history: list[ChangeHistoryEntry] = []
+            if self._has_stored_document():
                 existing_doc = self._read_store()
+                existing_history = list(existing_doc.history)
                 for prop_id, prop in existing_doc.proposals.items():
                     if prop.status == ProposalStatus.PENDING:
                         existing_proposals[prop_id] = prop.model_copy(
@@ -123,9 +229,11 @@ class LocalJsonRepository(ScheduleRepository):
                 update={"revision_number": 1, "updated_at": now},
             )
             doc = _LocalStoreDocument(
+                schema_version=CURRENT_SCHEMA_VERSION,
                 active_schedule=reset_state,
                 proposals=existing_proposals,
                 history=[
+                    *existing_history,
                     ChangeHistoryEntry(
                         revision_number=1,
                         timestamp=now,
@@ -133,7 +241,7 @@ class LocalJsonRepository(ScheduleRepository):
                         actor=actor,
                         summary="Reset schedule to baseline demonstration seed.",
                         moved_activity_ids=[],
-                    )
+                    ),
                 ],
             )
             self._write_store_atomic(doc)
@@ -160,7 +268,8 @@ class LocalJsonRepository(ScheduleRepository):
                 },
             )
             doc.active_schedule = unscheduled_state
-            doc.history = [
+            # Append-only audit trail: clearing placements must not erase history.
+            doc.history.append(
                 ChangeHistoryEntry(
                     revision_number=1,
                     timestamp=now,
@@ -172,7 +281,7 @@ class LocalJsonRepository(ScheduleRepository):
                     ),
                     moved_activity_ids=[],
                 )
-            ]
+            )
             self._write_store_atomic(doc)
             return unscheduled_state.model_copy(deep=True)
 
@@ -308,6 +417,34 @@ class LocalJsonRepository(ScheduleRepository):
                         [
                             f"Proposal '{proposal_id}' failed repair-context integrity check: "
                             "affected_activity_ids do not match repair_context."
+                        ]
+                    )
+
+            if (
+                proposal.operation == OperationType.ADD
+                and proposal.catalog_additions is not None
+            ):
+                if (
+                    not proposal.validated_context_hash
+                    or not proposal.validated_context_hash.strip()
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' introduces new catalog records but lacks "
+                            "the required catalog-additions integrity fingerprint, and must be "
+                            "recreated before it can be committed."
+                        ]
+                    )
+                expected_catalog_hash = compute_catalog_additions_fingerprint(
+                    proposal.catalog_additions
+                )
+                if not verify_sha256_fingerprint(
+                    proposal.validated_context_hash, expected_catalog_hash
+                ):
+                    raise ScheduleValidationError(
+                        [
+                            f"Proposal '{proposal_id}' failed catalog-additions integrity check: "
+                            "stored catalog_additions do not match the validated fingerprint."
                         ]
                     )
 

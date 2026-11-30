@@ -232,8 +232,20 @@ def build_tool_declarations() -> list[dict[str, Any]]:
                 "that case. Use required_days/required_start_slots ONLY for explicit mandatory "
                 "day/time wording (e.g. 'on Tuesday', 'must be Tuesday'); use preferred_days/"
                 "preferred_start_slots for soft preferences the solver may leave unsatisfied. "
-                "Resolves entities by exact IDs from get_schedule_overview. Does NOT commit or "
-                "approve the proposal, and never modifies an existing activity."
+                "INSTRUCTORS AND GROUP: give EITHER an existing exact ID from "
+                "get_schedule_overview (person_id / co_person_ids / group_id) OR a draft reference "
+                "(person_ref / co_person_refs / group_ref) naming a client_ref you declare in "
+                "catalog_additions. Use co_person_ids/co_person_refs for co-taught sessions with "
+                "several instructors. NEW PEOPLE AND GROUPS: when an instructor or student group "
+                "does not exist yet, declare it in catalog_additions with a short client_ref of "
+                "your choosing (e.g. 'zainab'); NEVER invent a persistent database ID — Python "
+                "generates every real ID and commits the new records together with the activity as "
+                "ONE revision, or not at all. Every draft must supply either explicit availability "
+                "windows or use_institution_default_availability=true; if you do not know an "
+                "instructor's availability, ask the user instead of guessing. A draft whose name "
+                "matches an existing record is rejected as ambiguous: reference the existing ID "
+                "instead. catalog_additions cannot add rooms or equipment. Does NOT commit or "
+                "approve the proposal, and never modifies an existing activity or catalog record."
             ),
             "parameters": _build_tool_parameters(AddActivityRequest),
         },

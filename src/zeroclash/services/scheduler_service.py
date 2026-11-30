@@ -13,17 +13,23 @@ from zeroclash.domain.exceptions import (
 from zeroclash.domain.models import (
     SLOTS_PER_DAY,
     Activity,
+    CatalogAdditions,
     EntityUnavailability,
     GenerationProposalContext,
+    Group,
     OperationType,
+    Person,
     ProposalStatus,
     RepairProposalContext,
     ScheduleProposal,
     ScheduleState,
+    TimeWindow,
     activity_instructor_ids,
+    compute_catalog_additions_fingerprint,
     compute_generation_context_fingerprint,
     compute_repair_context_fingerprint,
     compute_schedule_state_fingerprint,
+    institution_default_operating_windows,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
     resolve_updated_preferences,
@@ -31,6 +37,8 @@ from zeroclash.domain.models import (
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
+    DraftGroupRequest,
+    DraftPersonRequest,
     GenerateTimetableRequest,
     RepairScheduleRequest,
     UpdateActivityRequest,
@@ -46,11 +54,31 @@ _APPROVABLE_SOLVER_STATUSES = frozenset(
 )
 
 
+def _slugify(text: str, fallback: str) -> str:
+    """Return a short lowercase slug suitable for embedding in an identifier."""
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:24] or fallback
+
+
 def _generate_unique_activity_id(title: str, existing_ids: set[str]) -> str:
     """Create a readable, collision-free activity identifier."""
-    slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:24] or "activity"
+    slug = _slugify(title, "activity")
     while True:
         candidate = f"act_{slug}_{uuid4().hex[:6]}"
+        if candidate not in existing_ids:
+            return candidate
+
+
+def _generate_unique_entity_id(prefix: str, name: str, existing_ids: set[str]) -> str:
+    """Create a readable, collision-free persistent ID for a new person or group.
+
+    Python owns every persistent identifier. A draft entity supplied by the agent
+    carries only a `client_ref` that is meaningful inside one request; this function
+    turns it into a stable ID following the same convention as the seed catalog
+    (`inst_<slug>_<suffix>`, `grp_<slug>_<suffix>`).
+    """
+    slug = _slugify(name, prefix)
+    while True:
+        candidate = f"{prefix}_{slug}_{uuid4().hex[:6]}"
         if candidate not in existing_ids:
             return candidate
 
@@ -141,26 +169,200 @@ class SchedulerService:
                     ]
                 )
 
-    def _validate_add_references(
+    def _resolve_draft_availability(
+        self,
+        *,
+        kind: str,
+        client_ref: str,
+        name: str,
+        availability: list[TimeWindow],
+        use_institution_default: bool,
+    ) -> list[TimeWindow]:
+        """Resolve a draft entity's availability without ever inventing one.
+
+        Availability comes from exactly two places: explicit windows in the request, or
+        an explicit opt-in to the institution's configured operating window. Silence is
+        never treated as consent -- it raises a focused question instead, because a
+        guessed availability window would silently decide when real people must work.
+        """
+        if availability:
+            return [window.model_copy(deep=True) for window in availability]
+        if use_institution_default:
+            return institution_default_operating_windows()
+        raise ScheduleValidationError(
+            [
+                f"New {kind} '{name}' (client_ref='{client_ref}') has no availability windows, "
+                f"and ZeroClash never invents availability. Please either provide explicit "
+                f"availability windows for '{client_ref}', or confirm the institution's standard "
+                "operating window (Mon-Fri 08:00-18:00, excluding the Friday 13:00-14:30 Jummah "
+                "break) by setting use_institution_default_availability=true for that draft."
+            ]
+        )
+
+    def _reject_ambiguous_name(
+        self,
+        *,
+        kind: str,
+        draft_name: str,
+        client_ref: str,
+        existing_by_name: dict[str, str],
+        reference_field: str,
+    ) -> None:
+        """Refuse to create a new record whose name matches an existing one.
+
+        An ambiguous name must never be silently treated as a brand-new entity: that is
+        how duplicate instructors and phantom sections get into a catalog. The user is
+        asked to disambiguate by real ID instead.
+        """
+        existing_id = existing_by_name.get(draft_name.strip().casefold())
+        if existing_id is None:
+            return
+        raise ScheduleValidationError(
+            [
+                f"A {kind} named '{draft_name}' already exists in the catalog "
+                f"(id='{existing_id}'). This request is ambiguous: if you mean that existing "
+                f"{kind}, reference it by {reference_field}='{existing_id}' instead of creating "
+                f"a new record; if this is genuinely a different {kind}, give a distinguishing "
+                f"name before adding it as client_ref='{client_ref}'."
+            ]
+        )
+
+    def _resolve_catalog_additions(
         self,
         request: AddActivityRequest,
         active_state: ScheduleState,
+    ) -> tuple[CatalogAdditions, dict[str, str]]:
+        """Turn draft catalog entities into validated domain records with stable IDs.
+
+        Returns the authorized `CatalogAdditions` plus a map from each request-scoped
+        `client_ref` to the persistent ID Python generated for it. Raises before anything
+        is written if the drafts are ambiguous, incomplete, or collide with the catalog.
+        """
+        if request.catalog_additions is None:
+            return CatalogAdditions(), {}
+
+        people_by_name = {
+            person.name.strip().casefold(): person.id for person in active_state.people
+        }
+        groups_by_name = {
+            group.name.strip().casefold(): group.id for group in active_state.groups
+        }
+        existing_person_ids = {person.id for person in active_state.people}
+        existing_group_ids = {group.id for group in active_state.groups}
+
+        ref_to_id: dict[str, str] = {}
+        new_people: list[Person] = []
+        new_groups: list[Group] = []
+        seen_person_names: dict[str, str] = {}
+        seen_group_names: dict[str, str] = {}
+
+        for draft in request.catalog_additions.people:
+            self._reject_ambiguous_name(
+                kind="instructor",
+                draft_name=draft.name,
+                client_ref=draft.client_ref,
+                existing_by_name=people_by_name,
+                reference_field="person_id",
+            )
+            name_key = draft.name.strip().casefold()
+            if name_key in seen_person_names:
+                raise ScheduleValidationError(
+                    [
+                        f"catalog_additions lists two new instructors both named '{draft.name}' "
+                        f"(client_ref='{seen_person_names[name_key]}' and "
+                        f"client_ref='{draft.client_ref}'). Give them distinguishing names, or "
+                        "reference one of them a single time."
+                    ]
+                )
+            seen_person_names[name_key] = draft.client_ref
+
+            availability = self._resolve_draft_availability(
+                kind="instructor",
+                client_ref=draft.client_ref,
+                name=draft.name,
+                availability=draft.availability,
+                use_institution_default=draft.use_institution_default_availability,
+            )
+            new_id = _generate_unique_entity_id(
+                "inst", draft.name, existing_person_ids | set(ref_to_id.values())
+            )
+            existing_person_ids.add(new_id)
+            ref_to_id[draft.client_ref] = new_id
+            new_people.append(
+                Person(id=new_id, name=draft.name, role=draft.role, availability=availability)
+            )
+
+        for draft in request.catalog_additions.groups:
+            self._reject_ambiguous_name(
+                kind="student group",
+                draft_name=draft.name,
+                client_ref=draft.client_ref,
+                existing_by_name=groups_by_name,
+                reference_field="group_id",
+            )
+            name_key = draft.name.strip().casefold()
+            if name_key in seen_group_names:
+                raise ScheduleValidationError(
+                    [
+                        f"catalog_additions lists two new student groups both named "
+                        f"'{draft.name}' (client_ref='{seen_group_names[name_key]}' and "
+                        f"client_ref='{draft.client_ref}'). Give them distinguishing names, or "
+                        "reference one of them a single time."
+                    ]
+                )
+            seen_group_names[name_key] = draft.client_ref
+
+            availability = self._resolve_draft_availability(
+                kind="student group",
+                client_ref=draft.client_ref,
+                name=draft.name,
+                availability=draft.availability,
+                use_institution_default=draft.use_institution_default_availability,
+            )
+            new_id = _generate_unique_entity_id(
+                "grp", draft.name, existing_group_ids | set(ref_to_id.values())
+            )
+            existing_group_ids.add(new_id)
+            ref_to_id[draft.client_ref] = new_id
+            new_groups.append(
+                Group(id=new_id, name=draft.name, size=draft.size, availability=availability)
+            )
+
+        return CatalogAdditions(people=new_people, groups=new_groups), ref_to_id
+
+    def _validate_add_references(
+        self,
+        request: AddActivityRequest,
+        reference_state: ScheduleState,
+        *,
+        resolved_person_id: str,
+        resolved_co_person_ids: list[str],
+        resolved_group_id: str,
     ) -> str:
-        """Validate referenced entities and return a unique activity ID for ADD."""
-        existing_activity_ids = {a.id for a in active_state.activities}
+        """Validate referenced entities and return a unique activity ID for ADD.
+
+        `reference_state` already contains any new people and student groups this
+        proposal introduces, so a draft instructor resolves exactly like an existing one.
+        """
+        existing_activity_ids = {a.id for a in reference_state.activities}
 
         normalized_title = request.title.strip().casefold()
         duplicate = next(
             (
                 a
-                for a in active_state.activities
-                if a.group_id == request.group_id and a.title.strip().casefold() == normalized_title
+                for a in reference_state.activities
+                if a.group_id == resolved_group_id
+                and a.title.strip().casefold() == normalized_title
             ),
             None,
         )
         if duplicate is not None:
-            groups_by_id = {g.id: g for g in active_state.groups}
-            group_label = groups_by_id[request.group_id].name if request.group_id in groups_by_id else request.group_id
+            groups_by_id = {g.id: g for g in reference_state.groups}
+            group_label = (
+                groups_by_id[resolved_group_id].name
+                if resolved_group_id in groups_by_id
+                else resolved_group_id
+            )
             raise ScheduleValidationError(
                 [
                     f"A '{duplicate.title}' activity (activity_id='{duplicate.id}') already exists "
@@ -183,9 +385,9 @@ class SchedulerService:
         probe_activity = Activity(
             id=new_id,
             title=request.title,
-            person_id=request.person_id,
-            co_person_ids=list(request.co_person_ids),
-            group_id=request.group_id,
+            person_id=resolved_person_id,
+            co_person_ids=list(resolved_co_person_ids),
+            group_id=resolved_group_id,
             duration_slots=request.duration_slots,
             required_resource_type=request.required_resource_type,
             additional_resource_types=list(request.additional_resource_types),
@@ -194,7 +396,7 @@ class SchedulerService:
             preferred_resource_ids=list(request.preferred_resource_ids),
             preferred_additional_resource_ids=list(request.preferred_additional_resource_ids),
         )
-        self._validate_activity_references(probe_activity, active_state)
+        self._validate_activity_references(probe_activity, reference_state)
         return new_id
 
     def _build_rejected_unapprovable_proposal(
@@ -314,16 +516,52 @@ class SchedulerService:
                 raise EntityNotFoundError("activity", act_id)
 
     def propose_add(self, request: AddActivityRequest) -> ScheduleProposal:
-        """Propose adding a new activity without moving, modifying, or removing existing ones."""
+        """Propose adding a new activity without moving, modifying, or removing existing ones.
+
+        The request may introduce new instructors and a new student group alongside the
+        activity. They are resolved here, merged into the single candidate state, and
+        committed with it as one revision -- or, if anything fails, not at all.
+        """
         active_state = self.repository.get_active_schedule()
-        new_activity_id = self._validate_add_references(request, active_state)
+        catalog_additions, ref_to_id = self._resolve_catalog_additions(request, active_state)
+
+        working_state = active_state.model_copy(deep=True)
+        working_state.people.extend(
+            person.model_copy(deep=True) for person in catalog_additions.people
+        )
+        working_state.groups.extend(
+            group.model_copy(deep=True) for group in catalog_additions.groups
+        )
+
+        resolved_person_id = (
+            request.person_id
+            if request.person_id is not None
+            else ref_to_id[str(request.person_ref)]
+        )
+        resolved_co_person_ids = [
+            *request.co_person_ids,
+            *(ref_to_id[ref] for ref in request.co_person_refs),
+        ]
+        resolved_group_id = (
+            request.group_id
+            if request.group_id is not None
+            else ref_to_id[str(request.group_ref)]
+        )
+
+        new_activity_id = self._validate_add_references(
+            request,
+            working_state,
+            resolved_person_id=resolved_person_id,
+            resolved_co_person_ids=resolved_co_person_ids,
+            resolved_group_id=resolved_group_id,
+        )
 
         new_activity = Activity(
             id=new_activity_id,
             title=request.title,
-            person_id=request.person_id,
-            co_person_ids=list(request.co_person_ids),
-            group_id=request.group_id,
+            person_id=resolved_person_id,
+            co_person_ids=resolved_co_person_ids,
+            group_id=resolved_group_id,
             duration_slots=request.duration_slots,
             required_resource_type=request.required_resource_type,
             additional_resource_types=list(request.additional_resource_types),
@@ -333,7 +571,7 @@ class SchedulerService:
             preferred_additional_resource_ids=list(request.preferred_additional_resource_ids),
         )
 
-        working_state = active_state.model_copy(deep=True)
+        additions_for_proposal = None if catalog_additions.is_empty else catalog_additions
         working_state.activities.append(new_activity)
 
         locked_ids = {a.id for a in active_state.activities}
@@ -383,6 +621,7 @@ class SchedulerService:
             allow_move_others=False,
             required_days=required_days,
             required_start_slots=required_start_slots,
+            catalog_additions=additions_for_proposal,
         )
         diff_report = compute_schedule_diff(active_state, candidate_state)
 
@@ -423,12 +662,18 @@ class SchedulerService:
             proposed_state=candidate_state,
             diffs=diff_report.items,
             moved_activity_ids=diff_report.moved_activity_ids,
+            catalog_additions=additions_for_proposal,
             solver_status=solver_result.status.value,
             solver_message=solver_result.message,
             solve_time_ms=solver_result.solve_time_ms,
             validation_passed=True,
             validation_errors=[],
             validated_state_hash=compute_schedule_state_fingerprint(candidate_state),
+            validated_context_hash=(
+                compute_catalog_additions_fingerprint(additions_for_proposal)
+                if additions_for_proposal is not None
+                else None
+            ),
             status=ProposalStatus.PENDING,
         )
         return self.repository.save_proposal(proposal)
@@ -1220,6 +1465,7 @@ class SchedulerService:
                 candidate_state=proposal.proposed_state,
                 operation=OperationType.ADD,
                 allow_move_others=False,
+                catalog_additions=proposal.catalog_additions,
             )
             if not live_validation.passed or live_validation.errors:
                 raise ScheduleValidationError(
