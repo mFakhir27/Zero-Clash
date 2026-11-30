@@ -4,7 +4,12 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from zeroclash.domain.models import DayOfWeek, ScheduleState, TimeWindow
+from zeroclash.domain.models import (
+    DayOfWeek,
+    ScheduleState,
+    TimeWindow,
+    activity_instructor_ids,
+)
 from zeroclash.domain.requests import EntityUnavailability, RepairScheduleRequest
 
 
@@ -95,8 +100,10 @@ def detect_affected_activity_ids(
 ) -> set[str]:
     """Identify activities whose current assignment overlaps reported unavailability.
 
-    Checks person, student group, primary room, and all additional portable
-    equipment resources assigned to each activity.
+    Checks every instructor (primary person plus co-instructors), the student
+    group, the primary room, and all additional portable equipment resources
+    assigned to each activity. A co-instructor's absence therefore triggers a
+    repair exactly like the primary instructor's absence.
     """
     blocked_people, blocked_resources, blocked_groups = parse_extra_unavailability(
         extra_unavailability
@@ -113,7 +120,10 @@ def detect_affected_activity_ids(
         for slot in range(assignment.start_slot, assignment.end_slot):
             key = (assignment.day, slot)
             if (
-                key in blocked_people.get(activity.person_id, set())
+                any(
+                    key in blocked_people.get(instructor_id, set())
+                    for instructor_id in activity_instructor_ids(activity)
+                )
                 or key in blocked_groups.get(activity.group_id, set())
                 or any(
                     key in blocked_resources.get(res_id, set())

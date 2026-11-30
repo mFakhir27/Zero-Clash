@@ -20,6 +20,7 @@ from zeroclash.domain.models import (
     RepairProposalContext,
     ScheduleProposal,
     ScheduleState,
+    activity_instructor_ids,
     compute_generation_context_fingerprint,
     compute_repair_context_fingerprint,
     compute_schedule_state_fingerprint,
@@ -79,13 +80,26 @@ class SchedulerService:
         strict_preferred_primary: bool = False,
         strict_preferred_additional: bool = False,
     ) -> None:
-        """Verify person, group, and preferred resources exist (and optionally match type/capacity)."""
+        """Verify instructors, group, and preferred resources exist (and optionally match type/capacity).
+
+        Every instructor is checked, not just the primary one, so a co-instructor can never
+        reference a Person record that does not exist in the state being scheduled.
+        """
         people_by_id = {p.id: p for p in active_state.people}
         groups_by_id = {g.id: g for g in active_state.groups}
         resources_by_id = {r.id: r for r in active_state.resources}
 
-        if activity.person_id not in people_by_id:
-            raise EntityNotFoundError("person", activity.person_id)
+        if activity.person_id in activity.co_person_ids:
+            raise ScheduleValidationError(
+                [
+                    f"Activity '{activity.id}' lists its primary instructor "
+                    f"'{activity.person_id}' again as a co-instructor."
+                ]
+            )
+
+        for instructor_id in activity_instructor_ids(activity):
+            if instructor_id not in people_by_id:
+                raise EntityNotFoundError("person", instructor_id)
 
         if activity.group_id not in groups_by_id:
             raise EntityNotFoundError("group", activity.group_id)
@@ -170,6 +184,7 @@ class SchedulerService:
             id=new_id,
             title=request.title,
             person_id=request.person_id,
+            co_person_ids=list(request.co_person_ids),
             group_id=request.group_id,
             duration_slots=request.duration_slots,
             required_resource_type=request.required_resource_type,
@@ -307,6 +322,7 @@ class SchedulerService:
             id=new_activity_id,
             title=request.title,
             person_id=request.person_id,
+            co_person_ids=list(request.co_person_ids),
             group_id=request.group_id,
             duration_slots=request.duration_slots,
             required_resource_type=request.required_resource_type,
@@ -442,6 +458,22 @@ class SchedulerService:
         if target_person_id not in people_by_id:
             raise EntityNotFoundError("person", target_person_id)
 
+        target_co_person_ids = (
+            list(request.co_person_ids)
+            if request.co_person_ids is not None
+            else list(existing_activity.co_person_ids)
+        )
+        if target_person_id in target_co_person_ids:
+            raise ScheduleValidationError(
+                [
+                    f"Activity '{request.activity_id}': instructor '{target_person_id}' cannot be "
+                    "both the primary instructor and a co-instructor."
+                ]
+            )
+        for co_person_id in target_co_person_ids:
+            if co_person_id not in people_by_id:
+                raise EntityNotFoundError("person", co_person_id)
+
         target_group_id = (
             request.group_id if request.group_id is not None else existing_activity.group_id
         )
@@ -478,6 +510,7 @@ class SchedulerService:
         for field_name in (
             "title",
             "person_id",
+            "co_person_ids",
             "group_id",
             "duration_slots",
             "required_resource_type",
@@ -794,15 +827,16 @@ class SchedulerService:
         missing: list[str] = []
 
         for activity in scoped_activities:
-            person = people_by_id.get(activity.person_id)
             group = groups_by_id.get(activity.group_id)
-            if person is not None and not person.availability:
-                msg = (
-                    f"Faculty member '{person.name}' ({person.id}) has no availability windows "
-                    f"configured, which is required to schedule '{activity.title}'."
-                )
-                if msg not in missing:
-                    missing.append(msg)
+            for instructor_id in activity_instructor_ids(activity):
+                person = people_by_id.get(instructor_id)
+                if person is not None and not person.availability:
+                    msg = (
+                        f"Faculty member '{person.name}' ({person.id}) has no availability windows "
+                        f"configured, which is required to schedule '{activity.title}'."
+                    )
+                    if msg not in missing:
+                        missing.append(msg)
             if group is not None and not group.availability:
                 msg = (
                     f"Student section '{group.name}' ({group.id}) has no availability windows "

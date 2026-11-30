@@ -23,6 +23,17 @@ def _validate_optional_slots(slots: list[int] | None) -> list[int] | None:
     return slots
 
 
+def _clean_co_person_ids(values: list[str]) -> list[str]:
+    """Strip, reject blank entries, and deduplicate requested co-instructor IDs."""
+    cleaned: list[str] = []
+    for item in values:
+        value = item.strip()
+        if not value:
+            raise ValueError("co_person_ids cannot contain empty or whitespace-only identifiers.")
+        cleaned.append(value)
+    return _dedupe_preserve_order(cleaned)
+
+
 def _dedupe_preserve_order(values: list) -> list:
     """Return unique items preserving their first-seen order."""
     seen: set = set()
@@ -40,6 +51,7 @@ class AddActivityRequest(BaseModel):
     activity_id: str | None = Field(default=None, min_length=1)
     title: str = Field(min_length=1)
     person_id: str = Field(min_length=1)
+    co_person_ids: list[str] = Field(default_factory=list)
     group_id: str = Field(min_length=1)
     duration_slots: int = Field(gt=0, le=SLOTS_PER_DAY)
     required_resource_type: ResourceType
@@ -50,6 +62,21 @@ class AddActivityRequest(BaseModel):
     preferred_additional_resource_ids: list[str] = Field(default_factory=list)
     required_days: list[DayOfWeek] = Field(default_factory=list)
     required_start_slots: list[int] = Field(default_factory=list)
+
+    @field_validator("co_person_ids")
+    @classmethod
+    def _check_co_person_ids(cls, values: list[str]) -> list[str]:
+        """Normalize requested co-instructor IDs for a brand-new activity."""
+        return _clean_co_person_ids(values)
+
+    @model_validator(mode="after")
+    def _validate_distinct_instructors(self) -> "AddActivityRequest":
+        """Reject a co-instructor list that repeats the primary person_id."""
+        if self.person_id in self.co_person_ids:
+            raise ValueError(
+                f"co_person_ids must not repeat the primary person_id '{self.person_id}'."
+            )
+        return self
 
     @field_validator("preferred_start_slots")
     @classmethod
@@ -80,6 +107,7 @@ class UpdateActivityRequest(BaseModel):
     activity_id: str = Field(min_length=1)
     title: str | None = Field(default=None, min_length=1)
     person_id: str | None = Field(default=None, min_length=1)
+    co_person_ids: list[str] | None = None
     group_id: str | None = Field(default=None, min_length=1)
     duration_slots: int | None = Field(default=None, gt=0, le=SLOTS_PER_DAY)
     required_resource_type: ResourceType | None = None
@@ -116,6 +144,14 @@ class UpdateActivityRequest(BaseModel):
                 raise ValueError("Resource ID list cannot contain empty strings.")
             cleaned_list.append(cleaned)
         return _dedupe_preserve_order(cleaned_list)
+
+    @field_validator("co_person_ids")
+    @classmethod
+    def _check_co_person_ids(cls, values: list[str] | None) -> list[str] | None:
+        """Normalize optional co-instructor IDs; None means 'leave unchanged'."""
+        if values is None:
+            return None
+        return _clean_co_person_ids(values)
 
     @field_validator("preferred_days")
     @classmethod
@@ -157,6 +193,7 @@ class UpdateActivityRequest(BaseModel):
         updatable_fields = (
             self.title,
             self.person_id,
+            self.co_person_ids,
             self.group_id,
             self.duration_slots,
             self.required_resource_type,
@@ -180,6 +217,14 @@ class UpdateActivityRequest(BaseModel):
             raise ValueError(
                 "Cannot specify preferred_additional_resource_ids when "
                 "additional_resource_types is empty."
+            )
+        if (
+            self.co_person_ids is not None
+            and self.person_id is not None
+            and self.person_id in self.co_person_ids
+        ):
+            raise ValueError(
+                f"co_person_ids must not repeat the primary person_id '{self.person_id}'."
             )
         return self
 

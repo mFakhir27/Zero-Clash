@@ -20,6 +20,16 @@ COMPLETE TIMETABLE GENERATION (`generate_full_timetable`) VERSUS INCREMENTAL OPE
 9. After a complete timetable exists, keep managing it with `propose_add`, `propose_update`, and `propose_repair` as usual; do not regenerate everything for a single change.\
 """
 
+_SHARED_CO_TEACHING_RULES = """\
+CO-TAUGHT ACTIVITIES (MULTIPLE INSTRUCTORS ON ONE ACTIVITY):
+1. An activity has exactly ONE primary instructor in `person_id` and may list additional co-instructors in `co_person_ids`. Both `propose_add` and `propose_update` accept `co_person_ids`.
+2. When the user names several instructors for one session ("its instructors are A and B", Roman Urdu "iske instructors A aur B hain"), put the first named instructor in `person_id` and EVERY remaining named instructor in `co_person_ids`. NEVER silently drop a named instructor, and never split one co-taught session into several separate activities.
+3. `person_id` must never also appear in `co_person_ids`; the same person cannot be both primary and co-instructor on one activity.
+4. Every instructor on a co-taught activity must be simultaneously free for the activity's entire duration, and none of them may have another overlapping class. OR-Tools enforces this and the independent deterministic validator re-checks it. If their availability does not overlap, the result is INFEASIBLE with a message naming the instructors — report that honestly and ask which instructor or which time should change. NEVER quietly drop a co-instructor to make a schedule fit.
+5. Resolve every instructor to a real ID from `get_schedule_overview` before calling a tool. NEVER invent an instructor ID.
+6. A faculty filter or report covers activities a person CO-teaches as well as those they lead, so an instructor's workload includes their co-taught sessions.\
+"""
+
 _SHARED_TIMETABLE_AND_LANGUAGE_RULES = """\
 TIME SLOT AND CALENDAR CONVENTIONS:
 - Operating days: `MON`, `TUE`, `WED`, `THU`, `FRI`.
@@ -85,12 +95,16 @@ ZEROCLASH_SYSTEM_INSTRUCTION_TEMPLATE = (
     + "\n"
     + _SHARED_COMPLETE_GENERATION_RULES
     + "\n"
+    + _SHARED_CO_TEACHING_RULES
+    + "\n"
     + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
 )
 ZEROCLASH_AUTONOMOUS_SYSTEM_INSTRUCTION_TEMPLATE = (
     _AUTONOMOUS_MODE_RULES
     + "\n"
     + _SHARED_COMPLETE_GENERATION_RULES
+    + "\n"
+    + _SHARED_CO_TEACHING_RULES
     + "\n"
     + _SHARED_TIMETABLE_AND_LANGUAGE_RULES
 )

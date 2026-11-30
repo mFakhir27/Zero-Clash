@@ -236,6 +236,7 @@ class Activity(BaseModel):
     id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     person_id: str = Field(min_length=1)
+    co_person_ids: list[str] = Field(default_factory=list)
     group_id: str = Field(min_length=1)
     duration_slots: int = Field(gt=0, le=SLOTS_PER_DAY)
     required_resource_type: ResourceType
@@ -255,6 +256,55 @@ class Activity(BaseModel):
                     f"preferred_start_slots values must be in [0, {SLOTS_PER_DAY - 1}], got {slot}."
                 )
         return slots
+
+    @field_validator("co_person_ids")
+    @classmethod
+    def _validate_co_person_ids(cls, ids: list[str]) -> list[str]:
+        """Strip, reject blank entries, and deduplicate co-instructor identifiers."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_id in ids:
+            value = raw_id.strip()
+            if not value:
+                raise ValueError(
+                    "co_person_ids cannot contain empty or whitespace-only identifiers."
+                )
+            if value in seen:
+                continue
+            seen.add(value)
+            cleaned.append(value)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_distinct_instructors(self) -> "Activity":
+        """Reject a co-instructor list that repeats the primary person_id."""
+        if self.person_id in self.co_person_ids:
+            raise ValueError(
+                f"Activity '{self.id}': co_person_ids must not repeat the primary "
+                f"person_id '{self.person_id}'."
+            )
+        return self
+
+
+def activity_instructor_ids(activity: Activity) -> list[str]:
+    """Return every instructor assigned to an activity: [person_id, *co_person_ids].
+
+    This is the single shared source of truth for "who teaches this activity". The
+    solver, the independent deterministic validator, disruption detection, the diff
+    engine, the scheduler service, the agent tools, and the UI view models all call
+    it instead of reading `person_id` directly, so a co-instructor can never be
+    silently dropped from a constraint, an availability check, or a report.
+
+    For an activity with no co-instructors this returns `[person_id]`, so every
+    caller keeps its original single-instructor behavior exactly.
+    """
+    instructor_ids: list[str] = [activity.person_id]
+    seen: set[str] = {activity.person_id}
+    for co_id in activity.co_person_ids:
+        if co_id not in seen:
+            seen.add(co_id)
+            instructor_ids.append(co_id)
+    return instructor_ids
 
 
 class Assignment(BaseModel):
@@ -367,6 +417,8 @@ class ScheduleDiffItem(BaseModel):
     change_type: Literal["ADDED", "MODIFIED", "MOVED", "UNCHANGED", "REMOVED"]
     person_id: str = ""
     person_name: str = ""
+    co_person_ids: list[str] = Field(default_factory=list)
+    co_person_names: list[str] = Field(default_factory=list)
     group_id: str = ""
     group_name: str = ""
     day_time: str = ""

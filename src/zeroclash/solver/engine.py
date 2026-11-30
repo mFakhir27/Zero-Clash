@@ -4,7 +4,7 @@ Completely independent of Streamlit, Gemini, and Firestore.
 """
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import time
 from typing import Any
@@ -33,6 +33,7 @@ from zeroclash.domain.models import (
     Person,
     Resource,
     ScheduleState,
+    activity_instructor_ids,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
 )
@@ -180,7 +181,7 @@ def _resolve_operation_policy(
 
 def _compute_valid_day_start_pairs(
     activity: Activity,
-    person: Person,
+    persons: Sequence[Person],
     group: Group,
     person_avail: set[tuple[DayOfWeek, int]],
     group_avail: set[tuple[DayOfWeek, int]],
@@ -188,6 +189,17 @@ def _compute_valid_day_start_pairs(
     required_start_slots: set[int] | None = None,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
     """Precompute feasible (day_idx, start_slot) pairs and Stage 2 time-preference weights.
+
+    `persons` is every instructor assigned to the activity (primary plus co-instructors),
+    and `person_avail` must already be the INTERSECTION of their availability sets, so a
+    (day, slot) pair is feasible only when all of them are simultaneously free.
+
+    Stage 2 instructor preferences are scored by UNANIMITY rather than by summing: the day
+    bonus is awarded once only if every instructor lists that day in `preferred_days`, and
+    the window bonus once only if every instructor has preferred windows that all cover the
+    activity's whole span. An instructor who states no preference does not "prefer" the slot
+    and therefore withholds the bonus. With a single instructor both rules reduce exactly to
+    the previous behavior, so existing optimal solutions and preference scores are unchanged.
 
     `required_days`/`required_start_slots`, when given, are explicit hard requirements
     (e.g. an unambiguous "on Tuesday" request) and filter out every other day/slot
@@ -197,9 +209,17 @@ def _compute_valid_day_start_pairs(
     valid_pairs: list[tuple[int, int]] = []
     pref_table: list[tuple[int, int, int]] = []
 
-    person_pref_window_slots = expand_windows(person.preferred_windows)
+    person_pref_window_sets = [expand_windows(p.preferred_windows) for p in persons]
+    person_pref_window_slots: set[tuple[DayOfWeek, int]] = (
+        set.intersection(*person_pref_window_sets)
+        if person_pref_window_sets and all(person_pref_window_sets)
+        else set()
+    )
+    person_pref_day_sets = [set(p.preferred_days) for p in persons]
+    person_pref_days: set[DayOfWeek] = (
+        set.intersection(*person_pref_day_sets) if person_pref_day_sets else set()
+    )
     act_pref_days = set(activity.preferred_days)
-    person_pref_days = set(person.preferred_days)
     act_pref_starts = set(activity.preferred_start_slots)
 
     for day_idx, day in enumerate(DAY_ORDER):
@@ -321,7 +341,14 @@ def _build_cp_model(
     resource_intervals: dict[str, list[cp_model.IntervalVar]] = defaultdict(list)
 
     for activity in state.activities:
-        person = people_by_id[activity.person_id]
+        instructor_ids = activity_instructor_ids(activity)
+        missing_instructors = [pid for pid in instructor_ids if pid not in people_by_id]
+        if missing_instructors:
+            return None, (
+                f"Activity '{activity.id}' references unknown instructor(s) "
+                f"{sorted(missing_instructors)}."
+            )
+        instructors = [people_by_id[pid] for pid in instructor_ids]
         group = groups_by_id[activity.group_id]
 
         compat_primary = [
@@ -349,25 +376,40 @@ def _build_cp_model(
 
         req_days = (required_days_map or {}).get(activity.id)
         req_slots = (required_start_slots_map or {}).get(activity.id)
+        # Every instructor must be simultaneously free, so intersect their availability.
+        simultaneous_person_avail = set.intersection(
+            *[person_avail_map[pid] for pid in instructor_ids]
+        )
         valid_pairs, pref_table = _compute_valid_day_start_pairs(
             activity=activity,
-            person=person,
+            persons=instructors,
             group=group,
-            person_avail=person_avail_map[person.id],
+            person_avail=simultaneous_person_avail,
             group_avail=group_avail_map[group.id],
             required_days=req_days,
             required_start_slots=req_slots,
         )
         if not valid_pairs:
+            instructor_label = (
+                f"instructor '{instructors[0].name}'"
+                if len(instructors) == 1
+                else (
+                    f"all {len(instructors)} instructors ("
+                    + ", ".join(p.name for p in instructors)
+                    + ") simultaneously"
+                )
+            )
             if req_days or req_slots:
                 return None, (
                     "No feasible day/time window satisfies the explicit required "
                     f"day(s) {sorted(d.value for d in req_days) if req_days else 'any'} "
                     f"and/or start slot(s) {sorted(req_slots) if req_slots else 'any'} "
-                    f"given availability and Jummah break constraints for activity '{activity.id}'."
+                    f"given the availability of {instructor_label}, the student group, "
+                    f"and Jummah break constraints for activity '{activity.id}'."
                 )
             return None, (
-                f"No feasible day/time window respects availability and Jummah break "
+                "No feasible day/time window respects the availability of "
+                f"{instructor_label}, the student group, and the Jummah break "
                 f"for activity '{activity.id}'."
             )
 
@@ -394,14 +436,17 @@ def _build_cp_model(
         )
         model.Add(week_start == day_var * SLOT_STRIDE + start_var)
 
-        person_intervals[person.id].append(
-            model.NewIntervalVar(
-                week_start,
-                activity.duration_slots,
-                week_start + activity.duration_slots,
-                f"p_int_{activity.id}",
+        # One no-overlap interval per instructor: a co-instructor's other class blocks
+        # this slot exactly as the primary instructor's does.
+        for instructor_id in instructor_ids:
+            person_intervals[instructor_id].append(
+                model.NewIntervalVar(
+                    week_start,
+                    activity.duration_slots,
+                    week_start + activity.duration_slots,
+                    f"p_int_{activity.id}_{instructor_id}",
+                )
             )
-        )
         group_intervals[group.id].append(
             model.NewIntervalVar(
                 week_start,
@@ -753,8 +798,9 @@ def solve_schedule(
     people_by_id = {p.id: p for p in state.people}
     groups_by_id = {g.id: g for g in state.groups}
     for activity in state.activities:
-        if activity.person_id not in people_by_id:
-            raise EntityNotFoundError("person", activity.person_id)
+        for instructor_id in activity_instructor_ids(activity):
+            if instructor_id not in people_by_id:
+                raise EntityNotFoundError("person", instructor_id)
         if activity.group_id not in groups_by_id:
             raise EntityNotFoundError("group", activity.group_id)
 

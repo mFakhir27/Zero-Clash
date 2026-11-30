@@ -26,6 +26,7 @@ from zeroclash.domain.models import (
     DayOfWeek,
     OperationType,
     ScheduleState,
+    activity_instructor_ids,
     is_additional_resource_compatible,
     is_primary_resource_compatible,
     resolve_updated_preferences,
@@ -42,6 +43,8 @@ CHECKED_CONSTRAINTS: tuple[str, ...] = (
     "end_of_day_bound_le_20",
     "assignment_duration_matches_activity",
     "no_person_overlap",
+    "co_instructors_distinct_and_resolvable",
+    "co_instructor_simultaneous_availability_respected",
     "no_group_overlap",
     "no_resource_overlap",
     "resource_capacity_sufficient",
@@ -73,11 +76,16 @@ class ValidationResult(BaseModel):
 
 def _activity_core_signature(
     activity: Activity,
-) -> tuple[str, str, str, int, str, tuple[str, ...]]:
-    """Return comparable core definition tuple for activity preservation checks."""
+) -> tuple[str, str, tuple[str, ...], str, int, str, tuple[str, ...]]:
+    """Return comparable core definition tuple for activity preservation checks.
+
+    Co-instructors are part of an activity's core definition, so silently adding or
+    removing one is a definition change that preservation checks must detect.
+    """
     return (
         activity.title,
         activity.person_id,
+        tuple(activity.co_person_ids),
         activity.group_id,
         activity.duration_slots,
         activity.required_resource_type.value,
@@ -373,6 +381,7 @@ def _check_preservation_policy(
                 for fname in (
                     "title",
                     "person_id",
+                    "co_person_ids",
                     "group_id",
                     "duration_slots",
                     "required_resource_type",
@@ -525,6 +534,32 @@ def validate_schedule(
                 f"Activity '{activity.id}' references missing person '{activity.person_id}'."
             )
 
+        # co_instructors_distinct_and_resolvable: the primary instructor must not be
+        # repeated in co_person_ids, co_person_ids must hold no duplicates, and every
+        # co-instructor must resolve to a real Person record.
+        if activity.person_id in activity.co_person_ids:
+            errors.append(
+                f"Activity '{activity.id}' lists its primary instructor "
+                f"'{activity.person_id}' again in co_person_ids."
+            )
+        if len(set(activity.co_person_ids)) != len(activity.co_person_ids):
+            errors.append(
+                f"Activity '{activity.id}' has duplicate co_person_ids entries: "
+                f"{activity.co_person_ids}."
+            )
+        instructor_ids = activity_instructor_ids(activity)
+        instructors: list[Any] = []
+        for instructor_id in instructor_ids:
+            resolved_instructor = people_by_id.get(instructor_id)
+            if resolved_instructor is None:
+                if instructor_id != activity.person_id:
+                    errors.append(
+                        f"Activity '{activity.id}' references missing co-instructor "
+                        f"'{instructor_id}'."
+                    )
+                continue
+            instructors.append(resolved_instructor)
+
         group = groups_by_id.get(activity.group_id)
         if group is None:
             errors.append(
@@ -641,7 +676,8 @@ def validate_schedule(
 
         # Slot-by-slot availability, Jummah break, and overlap checks.
         jummah_violation_reported = False
-        person_avail_violation_reported = False
+        person_avail_reported: set[str] = set()
+        person_overlap_reported: set[str] = set()
         group_avail_violation_reported = False
         primary_avail_violation_reported = False
         add_avail_reported: set[str] = set()
@@ -657,18 +693,31 @@ def validate_schedule(
 
             day_slot = (assignment.day, slot)
 
-            if person is not None and day_slot not in person_avail_map[person.id]:
-                if not person_avail_violation_reported:
-                    role_label = (
-                        "Visiting faculty"
-                        if person.role == "visiting_faculty"
-                        else "Faculty"
-                    )
+            # person_availability_respected / visiting_faculty_availability_respected /
+            # co_instructor_simultaneous_availability_respected: EVERY instructor must be
+            # free for every slot the activity occupies.
+            for instructor in instructors:
+                if day_slot in person_avail_map[instructor.id]:
+                    continue
+                if instructor.id in person_avail_reported:
+                    continue
+                person_avail_reported.add(instructor.id)
+                role_label = (
+                    "Visiting faculty"
+                    if instructor.role == "visiting_faculty"
+                    else "Faculty"
+                )
+                if instructor.id == activity.person_id:
                     errors.append(
-                        f"{role_label} '{person.name}' is unavailable on {assignment.day.value} "
+                        f"{role_label} '{instructor.name}' is unavailable on {assignment.day.value} "
                         f"slot {slot} for '{activity.id}'."
                     )
-                    person_avail_violation_reported = True
+                else:
+                    errors.append(
+                        f"Co-instructor {role_label.lower()} '{instructor.name}' is unavailable "
+                        f"on {assignment.day.value} slot {slot} for '{activity.id}', so not all "
+                        "assigned instructors are simultaneously available."
+                    )
 
             if group is not None and day_slot not in group_avail_map[group.id]:
                 if not group_avail_violation_reported:
@@ -695,14 +744,18 @@ def validate_schedule(
                         )
                         add_avail_reported.add(add_res_id)
 
-            if person is not None:
-                p_key = (person.id, assignment.day, slot)
+            # no_person_overlap: checked per instructor, so a co-instructor who is already
+            # teaching elsewhere in this slot is caught independently of the solver.
+            for instructor in instructors:
+                p_key = (instructor.id, assignment.day, slot)
                 if p_key in person_slots:
                     other_id = person_slots[p_key]
-                    errors.append(
-                        f"Instructor overlap for '{person.name}' on {assignment.day.value} slot {slot}: "
-                        f"'{other_id}' and '{activity.id}'."
-                    )
+                    if other_id != activity.id and instructor.id not in person_overlap_reported:
+                        person_overlap_reported.add(instructor.id)
+                        errors.append(
+                            f"Instructor overlap for '{instructor.name}' on {assignment.day.value} "
+                            f"slot {slot}: '{other_id}' and '{activity.id}'."
+                        )
                 else:
                     person_slots[p_key] = activity.id
 

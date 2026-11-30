@@ -25,6 +25,7 @@ from zeroclash.domain.models import (
     ScheduleProposal,
     ScheduleState,
     TimeWindow,
+    activity_instructor_ids,
 )
 from zeroclash.domain.requests import (
     AddActivityRequest,
@@ -1001,6 +1002,13 @@ class AgentToolExecutor:
             assign = assign_by_act.get(act.id)
             person = people_by_id.get(act.person_id)
             group = groups_by_id.get(act.group_id)
+            co_person_ids = [
+                pid for pid in activity_instructor_ids(act) if pid != act.person_id
+            ]
+            co_person_names = [
+                people_by_id[pid].name if pid in people_by_id else pid
+                for pid in co_person_ids
+            ]
             prim_res = resources_by_id.get(assign.resource_id) if assign else None
             add_names = (
                 [
@@ -1016,6 +1024,9 @@ class AgentToolExecutor:
                     "title": act.title,
                     "person_id": act.person_id,
                     "person_name": person.name if person else act.person_id,
+                    "co_person_ids": co_person_ids,
+                    "co_person_names": co_person_names,
+                    "instructor_count": 1 + len(co_person_ids),
                     "group_id": act.group_id,
                     "group_name": group.name if group else act.group_id,
                     "duration_slots": act.duration_slots,
@@ -1055,6 +1066,12 @@ class AgentToolExecutor:
                 "operating_hours": "08:00-18:00 (slot 0=08:00, slot 10=13:00, slot 20=18:00)",
                 "friday_jummah_break": "FRI slots [10, 11, 12] (13:00-14:30) blocked",
             },
+            "co_teaching": (
+                "An activity has exactly one primary instructor (person_id) and may have "
+                "additional co-instructors (co_person_ids). Every listed instructor must be "
+                "simultaneously free for the activity's whole duration; OR-Tools and the "
+                "independent validator both enforce this."
+            ),
             "people": [
                 {
                     "id": p.id,
