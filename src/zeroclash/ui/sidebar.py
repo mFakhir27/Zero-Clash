@@ -12,6 +12,7 @@ from zeroclash.ui.view_models import (
     QUICK_DEMO_PROMPTS,
     DiagnosticSummary,
     is_demo_workspace,
+    workspace_origin_label,
 )
 
 
@@ -39,6 +40,7 @@ def render_sidebar(
                     <span>{esc(active_state.profile.name)}</span>
                     <span class="zc-pill zc-pill-blue">Rev #{active_state.revision_number}</span>
                 </div>
+                <div class="zc-origin">{esc(workspace_origin_label(active_state))}</div>
                 <div class="zc-dept-sub">
                     <span>Scheduled</span>
                     <strong>{sched_acts}/{total_acts} ({pct}%)</strong>

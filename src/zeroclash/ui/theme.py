@@ -4,7 +4,7 @@ STITCH_DASHBOARD_CSS = """
 <style>
 /* Clean dashboard spacing & typography */
 .block-container {
-    padding-top: 2.6rem;
+    padding-top: 3.6rem;
     padding-bottom: 3rem;
     max-width: 1440px;
     padding-left: 2.5rem;
@@ -20,10 +20,169 @@ STITCH_DASHBOARD_CSS = """
 .stButton button p,
 .stDownloadButton button p,
 .stFormSubmitButton button p,
-button[data-baseweb="tab"] p {
+[data-testid="stTab"] p {
     word-break: normal;
     overflow-wrap: normal;
 }
+
+/* Soft canvas with elevated white cards */
+[data-testid="stAppViewContainer"],
+[data-testid="stHeader"] {
+    background: #F8FAFC;
+}
+div[class*="st-key-zc_card_"],
+[data-testid="stForm"],
+[data-testid="stExpander"] details {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+div.st-key-zc_card_command {
+    padding: 1.15rem 1.25rem;
+    border-top: 3px solid #4F46E5;
+    box-shadow: 0 10px 25px rgba(30, 27, 75, 0.09);
+}
+/* The prompt form already sits inside the command card */
+.st-key-zc_card_command [data-testid="stForm"] {
+    border: none;
+    box-shadow: none;
+    padding: 0;
+}
+[class*="st-key-zc_card_start_"] { height: 100%; }
+[class*="st-key-btn_chip_"] button {
+    border-radius: 999px;
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    color: #3730A3;
+}
+
+/* Indigo primary buttons */
+[data-testid="stBaseButton-primary"]:not(:disabled),
+[data-testid="stBaseButton-primaryFormSubmit"]:not(:disabled) {
+    background: #4F46E5;
+    border: 1px solid #4F46E5;
+    color: #FFFFFF;
+    box-shadow: 0 2px 6px rgba(79, 70, 229, 0.28);
+}
+[data-testid="stBaseButton-primary"]:not(:disabled):hover,
+[data-testid="stBaseButton-primaryFormSubmit"]:not(:disabled):hover {
+    background: #4338CA;
+    border-color: #4338CA;
+    color: #FFFFFF;
+}
+
+/* Pill tabs */
+[data-testid="stTabs"] [role="tablist"] { gap: 0.4rem; }
+[data-testid="stTabs"] [data-testid="stTab"] {
+    height: auto;
+    padding: 0.4rem 1rem;
+    border-radius: 999px;
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    color: #334155;
+}
+[data-testid="stTabs"] [data-testid="stTab"] .react-aria-SelectionIndicator { display: none; }
+[data-testid="stTabs"] [data-testid="stTab"]:hover { border-color: #A5B4FC; }
+[data-testid="stTabs"] [data-testid="stTab"][aria-selected="true"] {
+    background: #4F46E5;
+    border-color: #4F46E5;
+}
+[data-testid="stTabs"] [data-testid="stTab"][aria-selected="true"] p {
+    color: #FFFFFF;
+    font-weight: 600;
+}
+
+/* Hero header */
+.zc-hero {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    box-sizing: border-box;
+    max-width: 100%;
+    background: linear-gradient(120deg, #0F172A 0%, #1E1B4B 100%);
+    border-radius: 14px;
+    padding: 1.25rem 1.5rem;
+    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.18);
+}
+.zc-hero-brand {
+    font-size: 1.65rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+    color: #FFFFFF;
+}
+.zc-hero-sub { font-size: 0.9rem; color: #C7D2FE; }
+.zc-hero-meta {
+    display: flex;
+    flex: 1 1 18rem;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 0.6rem;
+    min-width: 0;
+}
+.zc-hero-pill {
+    display: flex;
+    box-sizing: border-box;
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.4rem 0.85rem;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    font-size: 0.82rem;
+    color: #E2E8F0;
+    overflow-wrap: anywhere;
+}
+.zc-hero-pill strong { color: #FFFFFF; }
+.zc-hero-tag {
+    background: #FEF3C7;
+    color: #92400E;
+    border-radius: 999px;
+    padding: 0.1rem 0.55rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+}
+.zc-hero-badge {
+    padding: 0.4rem 0.8rem;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.5);
+    color: #A7F3D0;
+    font-size: 0.76rem;
+    font-weight: 700;
+}
+
+/* Setup wizard progress */
+.zc-steps {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: 0.5rem;
+    margin-bottom: 0.4rem;
+}
+.zc-step {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.4rem;
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-top: 3px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 0.45rem 0.7rem;
+    font-size: 0.8rem;
+    color: #334155;
+}
+.zc-step-done { border-top-color: #10B981; }
+.zc-step-current { border-color: #4F46E5; border-top-color: #4F46E5; background: #EEF2FF; }
+.zc-step-label { font-weight: 700; }
+.zc-step-status { font-size: 0.7rem; color: #64748B; white-space: nowrap; }
 
 /* Status pills & badges */
 .zc-pill {
@@ -64,11 +223,19 @@ button[data-baseweb="tab"] p {
     border: 1px solid #CBD5E1;
 }
 
+/* Sidebar demo / own-institution label */
+.zc-origin {
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: #4338CA;
+    margin-bottom: 0.3rem;
+}
+
 /* Sidebar department card */
 .zc-dept-card {
     background: #FFFFFF;
     border: 1px solid #E2E8F0;
-    border-radius: 10px;
+    border-radius: 12px;
     padding: 0.85rem 0.95rem;
     margin-bottom: 0.75rem;
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
@@ -153,20 +320,20 @@ button[data-baseweb="tab"] p {
 .zc-session-card {
     background: #FFFFFF;
     border: 1px solid #E2E8F0;
-    border-left: 4px solid #2563EB;
-    border-radius: 8px;
-    padding: 0.6rem 0.7rem;
-    margin-bottom: 0.5rem;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    border-left: 5px solid #4F46E5;
+    border-radius: 10px;
+    padding: 0.65rem 0.7rem;
+    margin-bottom: 0.55rem;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
 }
-.zc-session-card-bscs2a { border-left-color: #2563EB; }
+.zc-session-card-bscs2a { border-left-color: #4F46E5; }
 .zc-session-card-bscs4a { border-left-color: #D97706; }
 .zc-session-card-bscs6a { border-left-color: #7C3AED; }
 
 .zc-session-card-staged {
     background: #FFFBEB;
     border: 1.5px dashed #D97706;
-    border-left: 4px solid #D97706;
+    border-left: 5px solid #D97706;
 }
 .zc-session-card-moving {
     background: #F8FAFC;
@@ -184,8 +351,12 @@ button[data-baseweb="tab"] p {
     margin-bottom: 0.25rem;
 }
 .zc-card-time {
-    color: #64748B;
-    font-weight: 600;
+    background: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    border-radius: 999px;
+    padding: 0.08rem 0.5rem;
+    color: #334155;
+    font-weight: 700;
     white-space: nowrap;
 }
 .zc-group-badge {
@@ -201,12 +372,12 @@ button[data-baseweb="tab"] p {
 
 .zc-card-title {
     font-weight: 700;
-    font-size: 0.84rem;
+    font-size: 0.88rem;
     color: #0F172A;
     line-height: 1.25;
-    margin-bottom: 0.2rem;
+    margin-bottom: 0.3rem;
 }
-.zc-card-person {
+.zc-card-place {
     font-size: 0.75rem;
     color: #475569;
     margin-bottom: 0.28rem;

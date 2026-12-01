@@ -32,6 +32,7 @@ COLLEGE_LEVELS: tuple[str, ...] = ("First Year", "Second Year")
 UNIVERSITY_LEVELS: tuple[str, ...] = tuple(f"Semester {n}" for n in range(1, 9))
 SECTION_LABELS: tuple[str, ...] = ("A", "B", "C", "D")
 CUSTOM_CHOICE = "Other (type below)"
+SAMPLE_COLLEGE_NAME = "Apex College"
 
 DRAFT_COLLECTIONS: tuple[str, ...] = ("groups", "instructors", "resources", "subjects")
 
@@ -138,6 +139,92 @@ def make_profile(
     )
     request.to_profile()  # Validates timezone, operating window, and breaks together.
     return request.model_dump(mode="json")
+
+
+def sample_college_draft() -> dict[str, Any]:
+    """Return a complete synthetic six-day intermediate college draft.
+
+    Every availability is the explicit "institution standard hours" choice. The draft
+    is built through the same helpers as the forms, so it obeys the same rules.
+    """
+    draft = empty_draft()
+    draft["profile"] = make_profile(
+        name=SAMPLE_COLLEGE_NAME,
+        institution_type=InstitutionType.COLLEGE.value,
+        timezone="Asia/Karachi",
+        working_days=[day.value for day in DAY_ORDER],
+        day_start_slot=0,
+        day_end_slot=14,
+        default_period_slots=2,
+        include_jummah=True,
+    )
+
+    def hours() -> dict[str, Any]:
+        return availability_fields(
+            use_institution_hours=True, days=[], start_slot=0, end_slot=14
+        )
+
+    sections = {
+        key: add_group(
+            draft,
+            name="",
+            size=size,
+            department="",
+            program=program,
+            academic_level=level,
+            section="A",
+            availability=hours(),
+        )
+        for key, program, level, size in (
+            ("ics", "ICS", "First Year", 45),
+            ("eng", "Pre-Engineering", "First Year", 40),
+            ("med", "Pre-Medical", "Second Year", 35),
+        )
+    }
+    teachers = {
+        key: add_instructor(draft, name=name, role=role, availability=hours())
+        for key, name, role in (
+            ("math", "Mr. Imran Qureshi", "faculty"),
+            ("cs", "Ms. Sana Javed", "faculty"),
+            ("physics", "Mr. Faisal Mehmood", "faculty"),
+            ("biology", "Dr. Nadia Rehman", "visiting_faculty"),
+            ("english", "Ms. Rabia Anwar", "faculty"),
+        )
+    }
+    for name, resource_type, capacity in (
+        ("Room 11", ResourceType.LECTURE_HALL, 60),
+        ("Room 12", ResourceType.LECTURE_HALL, 50),
+        ("Computer Lab 1", ResourceType.COMPUTER_LAB, 50),
+    ):
+        add_resource(
+            draft,
+            name=name,
+            resource_type=resource_type.value,
+            capacity=capacity,
+            availability=hours(),
+        )
+
+    hall = ResourceType.LECTURE_HALL.value
+    lab = ResourceType.COMPUTER_LAB.value
+    for subject, section_keys, teacher, per_week, slots, room in (
+        ("English", ("ics", "eng", "med"), "english", 3, 2, hall),
+        ("Mathematics", ("ics", "eng"), "math", 4, 2, hall),
+        ("Physics", ("ics", "eng", "med"), "physics", 3, 2, hall),
+        ("Computer Science", ("ics",), "cs", 3, 2, hall),
+        ("Computer Practical", ("ics",), "cs", 1, 4, lab),
+        ("Biology", ("med",), "biology", 4, 2, hall),
+    ):
+        add_subject(
+            draft,
+            subject=subject,
+            group_refs=[sections[key] for key in section_keys],
+            instructor_refs=[teachers[teacher]],
+            co_instructor_refs=[],
+            sessions_per_week=per_week,
+            duration_slots=slots,
+            required_resource_type=room,
+        )
+    return draft
 
 
 def suggest_section_name(program: str, level: str, section: str) -> str:

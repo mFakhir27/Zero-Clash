@@ -31,6 +31,15 @@ from zeroclash.ui.education_tabs import (
     render_live_operations_section,
     render_review_and_create_section,
 )
+from zeroclash.ui.onboarding import (
+    MAIN_TABS,
+    MAIN_TABS_KEY,
+    SETUP_STEPS,
+    SETUP_TABS_KEY,
+    render_starter_row,
+    render_step_progress_html,
+    start_blank_institution,
+)
 from zeroclash.ui.state import (
     approve_staged_proposal,
     dispatch_agent_prompt,
@@ -45,6 +54,7 @@ from zeroclash.ui.view_models import (
     TimetableCardView,
     build_slot_options,
     build_timetable_grid,
+    example_requests,
     execute_ui_operation,
     export_printable_timetable_html,
     export_timetable_csv,
@@ -54,17 +64,39 @@ from zeroclash.ui.view_models import (
     format_trace_badges,
     working_day_values,
     working_week_label,
+    workspace_origin_label,
 )
+from zeroclash.ui.workspace_draft import empty_draft
 
 
 def render_top_header_bar(active_state: ScheduleState) -> None:
-    """Render the active institution name and revision."""
+    """Render the ZeroClash hero header with the active workspace and revision."""
     updated_str = format_karachi_timestamp(active_state.timezone, active_state.updated_at)
-    st.markdown(f"### {active_state.profile.name}")
+    st.markdown(_render_hero_html(active_state), unsafe_allow_html=True)
     st.caption(
-        f"{active_state.profile.institution_type.value.title()} · "
         f"Revision #{active_state.revision_number} · "
         f"Updated {updated_str} ({active_state.timezone})"
+    )
+
+
+def _render_hero_html(active_state: ScheduleState) -> str:
+    """Build the hero header as one HTML block."""
+    esc = html.escape
+    count = len(active_state.activities)
+    noun = "class" if count == 1 else "classes"
+    return (
+        '<div class="zc-hero">'
+        '<div><div class="zc-hero-brand">ZeroClash</div>'
+        '<div class="zc-hero-sub">Autonomous Academic Timetabling &amp; Conflict '
+        "Recovery</div></div>"
+        '<div class="zc-hero-meta">'
+        '<div class="zc-hero-pill">'
+        f'<span class="zc-hero-tag">{esc(workspace_origin_label(active_state))}</span>'
+        f"<strong>{esc(active_state.profile.name)}</strong>"
+        f"<span>{esc(active_state.profile.institution_type.value.title())} · "
+        f"{count} {noun}</span></div>"
+        '<div class="zc-hero-badge">OR-Tools + Deterministic Validator</div>'
+        "</div></div>"
     )
 
 
@@ -212,14 +244,14 @@ def _render_card_html(card: TimetableCardView) -> str:
 
     return (
         f'<div class="{card_cls}">'
+        f'<div class="zc-card-title">{esc(card.title)}</div>'
         f'<div class="zc-card-top">'
-        f'<span class="{grp_cls}">{esc(card.group_name)}</span>'
         f'<span class="zc-card-time">{esc(card.time_range)}</span>'
         f"</div>"
-        f'<div class="zc-card-title">{esc(card.title)}</div>'
-        f'<div class="zc-card-person">{instructor_text}</div>'
+        f'<div class="zc-card-place">{esc(card.resource_name)}{equip_suffix}'
+        f" &middot; {instructor_text}</div>"
         f'<div class="zc-card-footer">'
-        f'<span>{esc(card.resource_name)}{equip_suffix}</span>'
+        f'<span class="{grp_cls}">{esc(card.group_name)}</span>'
         f'<span style="color:{badge_color};font-weight:700;">{esc(card.badge_text)}</span>'
         f"</div>"
         f"</div>"
@@ -370,12 +402,12 @@ def render_overview_tab(
     *,
     has_recovery_options: bool = False,
 ) -> None:
-    """Landing page: the AI command box first, then a short workspace summary."""
-    render_assistant_section()
-    st.divider()
+    """Landing page: the AI command box, the workspace summary, then the conversation."""
+    render_assistant_section(active_state)
     _render_workspace_summary(
         active_state, diagnostic, pending_proposal, has_recovery_options
     )
+    _render_conversation()
 
 
 def _render_workspace_summary(
@@ -407,9 +439,9 @@ def _render_workspace_summary(
             else ("Recovery options in Operations" if has_recovery_options else "Nothing"),
         ),
     )
-    for column, (label, value) in zip(st.columns(len(cards)), cards):
+    for index, (column, (label, value)) in enumerate(zip(st.columns(len(cards)), cards)):
         with column:
-            with st.container(border=True):
+            with st.container(border=True, key=f"zc_card_stat_{index}"):
                 st.caption(label)
                 st.markdown(f"**{value}**")
     st.caption(
@@ -419,23 +451,53 @@ def _render_workspace_summary(
     )
 
 
-def render_assistant_section() -> None:
-    """The single AI command box, the conversation, and secondary technical details."""
-    settings: Settings = st.session_state["zc_settings"]
-    readiness = check_client_readiness(settings)
-    agent_session: AgentSessionState = st.session_state["zc_agent_session"]
+def _fill_prompt(text: str) -> None:
+    """Put an example into the command box. Nothing is sent to the agent."""
+    st.session_state["zc_copilot_text_input"] = text
 
-    st.markdown("#### Ask ZeroClash")
-    st.caption(
-        "Describe what you need in English or Roman Urdu: build a timetable, add a class, "
-        "or fix a disruption."
-    )
-    if not readiness.ready:
+
+def _render_command_card(active_state: ScheduleState, ready: bool) -> None:
+    """The command card header: new-institution shortcut and example chips."""
+    title_col, create_col = st.columns([2.6, 1.4], vertical_alignment="center")
+    with title_col:
+        st.markdown("#### Ask ZeroClash")
+        st.caption(
+            "Describe what you need in English or Roman Urdu: build a timetable, add a "
+            "class, or fix a disruption."
+        )
+    with create_col:
+        st.button(
+            "Create New Institution",
+            key="btn_overview_create_institution",
+            type="primary",
+            width="stretch",
+            on_click=start_blank_institution,
+            help=(
+                "Set up your own college or university. Opens Setup step 1 with a blank "
+                "draft; the active workspace is not changed."
+            ),
+        )
+    if not ready:
         st.warning(
             "The AI assistant needs GEMINI_API_KEY. Setup, Timetable and Operations work "
             "without it and use the same scheduler and safety checks."
         )
 
+    examples = example_requests(active_state)
+    for column, (key, label, text) in zip(st.columns(len(examples)), examples):
+        with column:
+            st.button(
+                label,
+                key=f"btn_chip_{key}",
+                width="stretch",
+                on_click=_fill_prompt,
+                args=(text,),
+                help="Fills the box below. Nothing is sent until you click Ask ZeroClash.",
+            )
+
+
+def _render_prompt_form(agent_session: AgentSessionState) -> None:
+    """The prompt box, the replacement authorization, and the session call count."""
     with st.form("zc_copilot_prompt_form", clear_on_submit=True):
         prompt_input = st.text_area(
             "What do you need?",
@@ -463,6 +525,20 @@ def render_assistant_section() -> None:
         f"{agent_session.max_api_calls}"
     )
 
+
+def render_assistant_section(active_state: ScheduleState) -> None:
+    """The single AI command box."""
+    settings: Settings = st.session_state["zc_settings"]
+    readiness = check_client_readiness(settings)
+    agent_session: AgentSessionState = st.session_state["zc_agent_session"]
+
+    with st.container(border=True, key="zc_card_command"):
+        _render_command_card(active_state, readiness.ready)
+        _render_prompt_form(agent_session)
+
+
+def _render_conversation() -> None:
+    """The conversation and secondary technical details."""
     # Render conversation messages plainly (never gating UI behavior on clarification_needed).
     messages: list[dict[str, str]] = st.session_state.get("zc_chat_messages", [])
     if messages:
@@ -480,7 +556,7 @@ def _render_agent_trace(last_turn: AgentTurnResult) -> None:
     """One plain outcome line, with the full execution trace tucked into an expander."""
     tb = format_trace_badges(last_turn)
     st.caption(f"Last request: {tb['action_text']} · Safety check: {tb['validator_text']}")
-    with st.expander("Technical details"):
+    with st.expander("Technical details", expanded=False):
         partial = " · Partial completion" if tb["partial_completion"] else ""
         st.caption(
             f"Solver: {tb['solver_text']} · Model: {tb['model_label']} · "
@@ -1063,25 +1139,29 @@ def render_main_workspace(
     held_proposal = None if recovery_preview else pending_proposal
     render_staged_proposal_banner(active_state, held_proposal)
 
+    # Keyed, stateful tabs let onboarding buttons open a section and step.
     overview, setup, timetable, operations = st.tabs(
-        ["Overview", "Setup", "Timetable", "Operations"]
+        list(MAIN_TABS), key=MAIN_TABS_KEY, on_change="rerun"
     )
     with overview:
         render_overview_tab(
             active_state, diagnostic, held_proposal, has_recovery_options=recovery_preview
         )
     with setup:
+        render_starter_row(active_state)
         st.caption(
             "Follow the steps in order. Steps 1-3 edit a draft; nothing changes until you "
             "create the workspace in step 4."
         )
+        st.markdown(
+            render_step_progress_html(
+                st.session_state.get("zc_workspace_draft") or empty_draft(),
+                st.session_state.get(SETUP_TABS_KEY, SETUP_STEPS[0]),
+            ),
+            unsafe_allow_html=True,
+        )
         institution, sections, resources, review = st.tabs(
-            [
-                "1. Institution",
-                "2. Sections",
-                "3. Teachers, Rooms & Subjects",
-                "4. Review & Create",
-            ]
+            list(SETUP_STEPS), key=SETUP_TABS_KEY, on_change="rerun"
         )
         with institution:
             render_institution_setup_tab(active_state)

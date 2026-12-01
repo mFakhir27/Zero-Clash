@@ -26,6 +26,7 @@ from zeroclash.domain import (
 )
 from zeroclash.services import SchedulerService
 from zeroclash.ui import workspace_draft as wd
+from zeroclash.ui.onboarding import init_profile_form_defaults, sync_profile_form
 from zeroclash.ui.state import (
     approve_staged_proposal,
     record_manual_outcome,
@@ -34,6 +35,7 @@ from zeroclash.ui.view_models import (
     execute_ui_operation,
     run_schedule_diagnostic,
     working_day_values,
+    workspace_origin_label,
 )
 from zeroclash.validator import analyze_timetable_feasibility
 
@@ -142,26 +144,26 @@ def _draft_table(collection: str, rows: list[dict[str, Any]]) -> None:
 def render_institution_setup_tab(active_state: ScheduleState) -> None:
     """Institution type, name, week, hours, period length, and breaks."""
     st.markdown("#### Institution")
-    st.info(f"**Active workspace:** {active_state.profile.describe()}")
+    init_profile_form_defaults()
+    st.info(
+        f"**{workspace_origin_label(active_state)}** (active now): "
+        f"{active_state.profile.describe()}"
+    )
     st.caption(
         "This step edits a DRAFT. Nothing changes until you create the workspace in "
         "step 4. One institution is active at a time (not multi-tenant)."
     )
 
-    col_a, col_b = st.columns(2)
-    with col_a:
-        if st.button("Start a new empty draft", key="btn_new_draft"):
-            st.session_state["zc_workspace_draft"] = wd.empty_draft()
-            _flash("info", "Started an empty draft. The active workspace is unchanged.")
+    if st.button("Load active workspace into draft", key="btn_load_draft"):
+        try:
+            loaded = wd.draft_from_state(active_state)
+            st.session_state["zc_workspace_draft"] = loaded
+            sync_profile_form(loaded["profile"])
+            st.session_state["zc_confirm_replace_workspace"] = False
+            _flash("info", "Loaded the active workspace into the draft for editing.")
             st.rerun()
-    with col_b:
-        if st.button("Load active workspace into draft", key="btn_load_draft"):
-            try:
-                st.session_state["zc_workspace_draft"] = wd.draft_from_state(active_state)
-                _flash("info", "Loaded the active workspace into the draft for editing.")
-                st.rerun()
-            except ValueError as exc:
-                st.error(str(exc))
+        except ValueError as exc:
+            st.error(str(exc))
 
     with st.form("zc_profile_form"):
         institution_type = st.radio(
@@ -172,33 +174,29 @@ def render_institution_setup_tab(active_state: ScheduleState) -> None:
             key="zc_inst_type",
         )
         name = st.text_input("Institution Name", key="zc_inst_name")
-        timezone = st.text_input("Timezone (IANA)", value="Asia/Karachi", key="zc_inst_tz")
+        timezone = st.text_input("Timezone (IANA)", key="zc_inst_tz")
         days = st.multiselect(
-            "Working Days",
-            [d.value for d in DAY_ORDER],
-            default=["MON", "TUE", "WED", "THU", "FRI"],
-            key="zc_inst_days",
+            "Working Days", [d.value for d in DAY_ORDER], key="zc_inst_days"
         )
         c1, c2, c3 = st.columns(3)
         with c1:
             opens = st.selectbox(
-                "Opens", START_SLOTS, index=0, format_func=slot_to_clock, key="zc_inst_open"
+                "Opens", START_SLOTS, format_func=slot_to_clock, key="zc_inst_open"
             )
         with c2:
             closes = st.selectbox(
-                "Closes", END_SLOTS, index=19, format_func=slot_to_clock, key="zc_inst_close"
+                "Closes", END_SLOTS, format_func=slot_to_clock, key="zc_inst_close"
             )
         with c3:
             period = st.selectbox(
                 "Default Period",
                 [1, 2, 3, 4],
-                index=1,
                 format_func=lambda s: f"{s * 30} minutes",
                 key="zc_inst_period",
             )
         st.caption("The time grid is fixed: half-hour slots from 08:00 to 18:00.")
         jummah = st.checkbox(
-            "Friday Jummah prayer break (13:00-14:30)", value=True, key="zc_inst_jummah"
+            "Friday Jummah prayer break (13:00-14:30)", key="zc_inst_jummah"
         )
         st.markdown("**Optional additional break**")
         break_name = st.text_input("Break Name", key="zc_break_name")
@@ -208,11 +206,11 @@ def render_institution_setup_tab(active_state: ScheduleState) -> None:
         b1, b2 = st.columns(2)
         with b1:
             break_start = st.selectbox(
-                "Break From", START_SLOTS, index=8, format_func=slot_to_clock, key="zc_break_from"
+                "Break From", START_SLOTS, format_func=slot_to_clock, key="zc_break_from"
             )
         with b2:
             break_end = st.selectbox(
-                "Break Until", END_SLOTS, index=8, format_func=slot_to_clock, key="zc_break_to"
+                "Break Until", END_SLOTS, format_func=slot_to_clock, key="zc_break_to"
             )
         if st.form_submit_button("Save Institution Profile", type="primary"):
             try:
@@ -524,8 +522,17 @@ def render_review_and_create_section(active_state: ScheduleState) -> None:
 
     service: SchedulerService = st.session_state["zc_service"]
     existing = service.repository.describe_existing_workspace()
+    # Each replacement needs its own tick, so clear it after a successful creation.
+    if st.session_state.pop("zc_clear_replace_confirm", False):
+        st.session_state["zc_confirm_replace_workspace"] = False
     confirm = False
     if existing and (existing["groups"] or existing["activities"]):
+        st.info(
+            f"**Creating the new workspace replaces '{existing['institution_name']}'** "
+            f"({workspace_origin_label(active_state)}). Only one workspace is active at "
+            "a time. ZeroClash first saves a backup file of the current one, then makes "
+            "the new one active. Changes waiting for approval become stale."
+        )
         confirm = st.checkbox(
             f"Replace the active workspace '{existing['institution_name']}' "
             f"({existing['activities']} classes, {existing['assignments']} placements). "
@@ -541,6 +548,7 @@ def render_review_and_create_section(active_state: ScheduleState) -> None:
             result = service.create_institution_workspace(request, actor="human")
             st.session_state["zc_pending_proposal_id"] = None
             st.session_state["zc_last_turn_result"] = None
+            st.session_state["zc_clear_replace_confirm"] = True
             backup = f" Backup: {result.backup_path}" if result.backup_path else ""
             _flash(
                 "success",
@@ -596,7 +604,7 @@ def _render_recovery_plan(state: ScheduleState) -> None:
         ))
     for number, option in enumerate(plan.alternatives, start=1):
         context = option.repair_context
-        with st.container(border=True):
+        with st.container(border=True, key=f"zc_card_option_{option.proposal_id}"):
             strategy = context.strategy if context else "RESCHEDULE_AFFECTED"
             st.markdown(f"**Option {number}: {strategy.replace('_', ' ').title()}**")
             st.write(option.summary)
