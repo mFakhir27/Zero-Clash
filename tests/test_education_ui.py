@@ -15,8 +15,10 @@ from zeroclash.data import build_cs_department_seed
 from zeroclash.domain import DayOfWeek, InstitutionType, ProposalStatus
 from zeroclash.repository import LocalJsonRepository
 from zeroclash.services import SchedulerService
-from zeroclash.ui import export_timetable_csv
+from zeroclash.ui import build_timetable_grid, export_timetable_csv, run_schedule_diagnostic
 from zeroclash.ui import workspace_draft as wd
+from zeroclash.ui.tabs import _render_card_html, _render_hero_html
+from zeroclash.ui.view_models import workspace_origin_label
 
 APP_PATH = str(Path(__file__).resolve().parents[1] / "src" / "zeroclash" / "ui" / "app.py")
 
@@ -500,3 +502,200 @@ def test_ui_demo_access_code_gate_blocks_then_unlocks(tmp_path: Path) -> None:
     _submit(at, "Unlock Workspace")
     assert at.tabs[0].label == "Overview"
     assert at.text_area(key="zc_copilot_text_input") is not None
+
+
+# ------------------------------------------------------------------ onboarding
+
+
+def _markdown(at: AppTest) -> str:
+    return "\n".join(str(item.value) for item in at.markdown)
+
+
+def _hero(at: AppTest) -> str:
+    return next(str(m.value) for m in at.markdown if 'class="zc-hero"' in str(m.value))
+
+
+def _backups(tmp_path: Path) -> list[Path]:
+    return sorted(tmp_path.glob("*.backup-*.json"))
+
+
+def _assert_no_widget_default_warnings(at: AppTest) -> None:
+    assert not [w.value for w in at.warning if "default value" in str(w.value)]
+
+
+def test_ui_overview_create_institution_opens_step_one_with_a_blank_draft(
+    tmp_path: Path,
+) -> None:
+    at, repo = _app(tmp_path)
+    # Leave an old draft, typed values, and a ticked confirmation behind.
+    at.text_input(key="zc_inst_name").set_value("Old Draft College")
+    _submit(at, "Save Institution Profile")
+    at.checkbox(key="zc_confirm_replace_workspace").check().run()
+    at.text_input(key="zc_ins_name").set_value("Left Over")
+    before = repo.get_active_schedule()
+
+    shortcut = _tab(at, "Overview").button(key="btn_overview_create_institution")
+    assert shortcut.label == "Create New Institution"
+    assert shortcut.proto.type == "primary"
+    shortcut.click().run()
+    assert not at.exception, at.exception
+
+    assert at.session_state["zc_main_tabs"] == "Setup"
+    assert at.session_state["zc_setup_tabs"] == "1. Institution"
+    assert at.session_state["zc_workspace_draft"] == wd.empty_draft()
+    assert at.text_input(key="zc_inst_name").value == ""
+    assert at.text_input(key="zc_ins_name").value == ""
+    assert at.text_input(key="zc_inst_tz").value == "Asia/Karachi"
+    assert at.checkbox(key="zc_inst_jummah").value is True
+    assert at.checkbox(key="zc_confirm_replace_workspace").value is False
+    assert repo.get_active_schedule() == before
+    assert _backups(tmp_path) == []
+    _assert_no_widget_default_warnings(at)
+
+
+def test_ui_setup_starter_row_offers_three_choices_and_step_progress(
+    tmp_path: Path,
+) -> None:
+    at, _ = _app(tmp_path)
+    setup = _tab(at, "Setup")
+    assert [
+        setup.button(key=key).label
+        for key in ("btn_new_draft", "btn_load_sample_college", "btn_load_sample_university")
+    ] == [
+        "Create Blank Institution (College / University)",
+        "Load Sample College (6-Day Intermediate)",
+        "Load Sample University (5-Day BSCS)",
+    ]
+    assert _markdown(at).count('class="zc-step-status">To do<') == 4
+    infos = " ".join(str(item.value) for item in at.info)
+    assert "Creating the new workspace replaces 'Computer Science Department'" in infos
+    assert "saves a backup file" in infos
+    _assert_no_widget_default_warnings(at)
+
+
+def test_ui_sample_college_is_a_draft_until_confirmed_then_schedules_six_days(
+    tmp_path: Path,
+) -> None:
+    at, repo = _app(tmp_path)
+    before = repo.get_active_schedule()
+
+    at.button(key="btn_load_sample_college").click().run()
+    assert not at.exception, at.exception
+    assert at.session_state["zc_main_tabs"] == "Setup"
+    assert at.session_state["zc_setup_tabs"] == "4. Review & Create"
+    assert at.text_input(key="zc_inst_name").value == wd.SAMPLE_COLLEGE_NAME
+    assert len(at.multiselect(key="zc_inst_days").value) == 6
+    assert wd.missing_information(at.session_state["zc_workspace_draft"]) == []
+    assert 'class="zc-step-status">Ready<' in _markdown(at)
+    assert repo.get_active_schedule() == before  # only a draft so far
+    _assert_no_widget_default_warnings(at)
+
+    at.button(key="btn_create_workspace").click().run()
+    assert "Workspace NOT created" in _errors(at)
+    assert repo.get_active_schedule() == before
+
+    at.checkbox(key="zc_confirm_replace_workspace").check().run()
+    at.button(key="btn_create_workspace").click().run()
+    assert not at.exception, at.exception
+    state = repo.get_active_schedule()
+    assert state.profile.name == wd.SAMPLE_COLLEGE_NAME
+    assert state.profile.institution_type is InstitutionType.COLLEGE
+    assert len(state.profile.working_days) == 6
+    assert len(_backups(tmp_path)) == 1
+    # The next replacement needs a fresh tick.
+    assert at.checkbox(key="zc_confirm_replace_workspace").value is False
+    assert "Loaded Demo Workspace" in _hero(at)
+
+    _submit(at, "Generate Complete Timetable")
+    state = repo.get_active_schedule()
+    assert len(state.assignments) == len(state.activities) > 0, _errors(at)
+    assert run_schedule_diagnostic(state).full_schedule_valid is True
+
+
+@pytest.mark.parametrize("starting_point", ["edited_demo", "own_institution"])
+def test_ui_sample_university_needs_confirmation_and_always_backs_up(
+    tmp_path: Path, starting_point: str
+) -> None:
+    at, repo = _app(tmp_path)
+    if starting_point == "own_institution":
+        _build_workspace_through_ui(at, "college")
+        at.checkbox(key="zc_confirm_replace_workspace").check().run()
+        at.button(key="btn_create_workspace").click().run()
+        assert "Your Institution" in _hero(at)
+    else:
+        repo.reset_to_unscheduled_catalog(actor="human")
+        at.run()
+    before = repo.get_active_schedule()
+    backups_before = set(_backups(tmp_path))
+
+    at.button(key="btn_load_sample_university").click().run()
+    assert repo.get_active_schedule() == before
+    at.button(key="btn_cancel_sample_university").click().run()
+    assert not at.exception, at.exception
+    assert repo.get_active_schedule() == before
+    assert set(_backups(tmp_path)) == backups_before
+
+    at.button(key="btn_load_sample_university").click().run()
+    at.button(key="btn_confirm_sample_university").click().run()
+    assert not at.exception, at.exception
+    loaded = repo.get_active_schedule()
+    assert loaded.profile.name == "Computer Science Department"
+    assert len(loaded.assignments) == 10
+    assert at.session_state["zc_main_tabs"] == "Timetable"
+    assert "Loaded Demo Workspace" in _hero(at)
+    [backup] = set(_backups(tmp_path)) - backups_before  # exactly one new backup
+    saved = LocalJsonRepository(backup).get_active_schedule()
+    assert saved == before
+
+
+def test_ui_example_chips_only_fill_the_command_box(tmp_path: Path) -> None:
+    at, repo = _app(tmp_path)
+    teacher_names = [p.name for p in repo.get_active_schedule().people]
+    expected = {
+        "btn_chip_roman_add": "add kar dein",
+        "btn_chip_absence": "available nahi hain",
+        "btn_chip_new_college": "Create a new intermediate college timetable",
+    }
+    for key, fragment in expected.items():
+        _tab(at, "Overview").button(key=key).click().run()
+        assert not at.exception, at.exception
+        filled = at.text_area(key="zc_copilot_text_input").value
+        assert fragment in filled
+        if key != "btn_chip_new_college":
+            assert any(name in filled for name in teacher_names)
+    assert at.session_state["zc_chat_messages"] == []
+    assert at.session_state["zc_agent_session"].api_calls_used == 0
+    assert repo.get_active_schedule().revision_number == 1
+
+
+def test_ui_hero_header_labels_the_workspace_and_escapes_its_name(tmp_path: Path) -> None:
+    at, _ = _app(tmp_path)
+    hero = _hero(at)
+    for text in (
+        "ZeroClash",
+        "Autonomous Academic Timetabling &amp; Conflict Recovery",
+        "Loaded Demo Workspace",
+        "Computer Science Department",
+        "University \u00b7 10 classes",
+        "OR-Tools + Deterministic Validator",
+    ):
+        assert text in hero
+
+    own = build_cs_department_seed()
+    own.profile.name = "<b>Mine</b>"
+    assert workspace_origin_label(own) == "Your Institution"
+    rendered = _render_hero_html(own)
+    assert "&lt;b&gt;Mine&lt;/b&gt;" in rendered and "<b>Mine</b>" not in rendered
+    own.profile.name = wd.SAMPLE_COLLEGE_NAME
+    assert workspace_origin_label(own) == "Loaded Demo Workspace"
+
+
+def test_timetable_session_card_shows_title_time_and_room_instructor_line() -> None:
+    columns = build_timetable_grid(build_cs_department_seed())
+    card = next(c for col in columns for c in col.cards if c.kind == "session")
+    markup = _render_card_html(card)
+    assert f'<div class="zc-card-title">{card.title}</div>' in markup
+    assert f'<span class="zc-card-time">{card.time_range}</span>' in markup
+    place = markup.split('<div class="zc-card-place">')[1].split("</div>")[0]
+    assert card.resource_name in place and card.person_name in place
+    assert card.group_name in markup and card.badge_text in markup

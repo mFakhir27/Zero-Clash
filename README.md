@@ -34,8 +34,8 @@ The app has four sections. **Overview** opens first.
 
 | Section | What you do there |
 |---|---|
-| **Overview** | Type a request in English or Roman Urdu in **Ask ZeroClash** (needs `GEMINI_API_KEY`) and check the workspace status. |
-| **Setup** | Four steps: **1. Institution**, **2. Sections**, **3. Teachers, Rooms & Subjects**, **4. Review & Create**. |
+| **Overview** | Type a request in English or Roman Urdu in **Ask ZeroClash** (needs `GEMINI_API_KEY`) or fill an example, start your own institution with **Create New Institution**, and check the workspace status. |
+| **Setup** | Start a blank institution or load a sample college or university. Four steps: **1. Institution**, **2. Sections**, **3. Teachers, Rooms & Subjects**, **4. Review & Create**. |
 | **Timetable** | **Weekly View** (filters, room-size filter under **More filters**, **Run Diagnostic**), **Generate**, **Catalog**, and **History & Export** (revision history, CSV and printable HTML). |
 | **Operations** | **Report an Incident** for checked recovery options, or **Manual Changes** to add, update or repair one class. |
 
@@ -51,7 +51,7 @@ active at a time; this is **not** multi-tenant. The shipped BSCS department load
 
 To build a new institution without a Gemini key:
 
-1. **Setup > 1. Institution**: click *Start a new empty draft*, then save the type, name, working days, hours and breaks with *Save Institution Profile*.
+1. Click **Create New Institution** on **Overview** (or *Create Blank Institution* at the top of **Setup**). In **1. Institution**, save the type, name, working days, hours and breaks with *Save Institution Profile*.
 2. **Setup > 2. Sections**: add sections with student counts.
 3. **Setup > 3. Teachers, Rooms & Subjects**: add instructors, rooms, and subject requirements. Availability must be stated.
 4. **Setup > 4. Review & Create**: confirm replacement if asked, then click *Create Institution Workspace*.

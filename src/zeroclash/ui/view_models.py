@@ -39,6 +39,7 @@ from zeroclash.domain import (
 from zeroclash.repository.base import ScheduleRepository
 from zeroclash.repository.local_json import LocalJsonRepository
 from zeroclash.services import SchedulerService, format_day_time, format_slot_time
+from zeroclash.ui.workspace_draft import SAMPLE_COLLEGE_NAME
 from zeroclash.validator import ValidationResult, validate_schedule
 
 DAY_DISPLAY_NAMES: dict[DayOfWeek, str] = {
@@ -956,6 +957,49 @@ def export_printable_timetable_html(state: ScheduleState) -> str:
 def is_demo_workspace(state: ScheduleState) -> bool:
     """Return True for the shipped CS department demonstration workspace."""
     return not state.subject_requirements and state.profile == InstitutionProfile()
+
+
+def workspace_origin_label(state: ScheduleState) -> str:
+    """Say whether the active workspace is shipped sample data or the user's own.
+
+    The sample college is recognised by its name; renaming it makes it the user's own.
+    """
+    if is_demo_workspace(state) or state.profile.name == SAMPLE_COLLEGE_NAME:
+        return "Loaded Demo Workspace"
+    return "Your Institution"
+
+
+def example_requests(state: ScheduleState) -> list[tuple[str, str, str]]:
+    """Return `(key, chip_label, prompt_text)` examples that name real workspace entries."""
+    group = state.groups[0].name if state.groups else "[section name]"
+    teacher_id = state.activities[0].person_id if state.activities else ""
+    teacher = next(
+        (p.name for p in state.people if p.id == teacher_id),
+        state.people[0].name if state.people else "[teacher name]",
+    )
+    days = list(state.profile.working_days)
+    day = DAY_DISPLAY_NAMES[DayOfWeek.WED if DayOfWeek.WED in days else days[0]]
+    return [
+        (
+            "roman_add",
+            "Roman Urdu: add a class",
+            f"{group} ke liye {day} ko {teacher} ki ek 90-minute extra lecture add kar "
+            "dein, lekin doosri classes ko move na karein.",
+        ),
+        (
+            "absence",
+            "Teacher absence recovery",
+            f"{teacher} {day} ko available nahi hain. Unki affected classes reschedule "
+            "kar dein, lekin doosri classes ko move na karein.",
+        ),
+        (
+            "new_college",
+            "Create new college timetable",
+            "Create a new intermediate college timetable for a Monday to Saturday week. "
+            "Before creating it, ask me for any missing sections, teacher availability, "
+            "rooms and subjects.",
+        ),
+    ]
 
 
 def _export_heading(state: ScheduleState) -> str:
