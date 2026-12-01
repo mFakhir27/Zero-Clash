@@ -1,4 +1,4 @@
-"""Four main workspace tabs, staged proposal banner, weekly timetable grid, and Co-Pilot trace strip."""
+"""Four main sections (Overview, Setup, Timetable, Operations) and their shared views."""
 
 import html
 from typing import Any
@@ -26,10 +26,10 @@ from zeroclash.repository import LocalJsonRepository
 from zeroclash.services import SchedulerService, format_slot_time
 from zeroclash.ui.education_tabs import (
     render_academic_structure_tab,
-    render_ai_builder_section,
     render_faculty_resources_tab,
     render_institution_setup_tab,
     render_live_operations_section,
+    render_review_and_create_section,
 )
 from zeroclash.ui.state import (
     approve_staged_proposal,
@@ -40,6 +40,7 @@ from zeroclash.ui.state import (
 )
 from zeroclash.ui.view_models import (
     DAY_DISPLAY_NAMES,
+    DayColumnView,
     DiagnosticSummary,
     TimetableCardView,
     build_slot_options,
@@ -57,36 +58,14 @@ from zeroclash.ui.view_models import (
 
 
 def render_top_header_bar(active_state: ScheduleState) -> None:
-    """Render the active institution header, session call counter, and CSV export."""
-    agent_session: AgentSessionState = st.session_state["zc_agent_session"]
+    """Render the active institution name and revision."""
     updated_str = format_karachi_timestamp(active_state.timezone, active_state.updated_at)
-
-    h_left, h_mid, h_right = st.columns([3.2, 1.4, 1.1])
-    with h_left:
-        st.markdown(f"#### {active_state.profile.name}")
-        st.caption(
-            f"{active_state.profile.institution_type.value.title()} · "
-            f"Active Revision **#{active_state.revision_number}** · "
-            f"Timezone `{active_state.timezone}` · Last Updated `{updated_str}`"
-        )
-    with h_mid:
-        st.markdown(
-            f'<div style="padding-top:0.45rem;">'
-            f'<span class="zc-pill zc-pill-slate">Session API Budget: '
-            f"{agent_session.api_calls_used}/{agent_session.max_api_calls} calls</span>"
-            f"</div>",
-            unsafe_allow_html=True,
-        )
-    with h_right:
-        csv_data = export_timetable_csv(active_state)
-        st.download_button(
-            label="Export Timetable CSV",
-            data=csv_data,
-            file_name=f"zeroclash_timetable_rev_{active_state.revision_number}.csv",
-            mime="text/csv",
-            key="hdr_download_csv",
-            width="stretch",
-        )
+    st.markdown(f"### {active_state.profile.name}")
+    st.caption(
+        f"{active_state.profile.institution_type.value.title()} · "
+        f"Revision #{active_state.revision_number} · "
+        f"Updated {updated_str} ({active_state.timezone})"
+    )
 
 
 def _render_status_banner() -> None:
@@ -235,7 +214,7 @@ def _render_card_html(card: TimetableCardView) -> str:
         f'<div class="{card_cls}">'
         f'<div class="zc-card-top">'
         f'<span class="{grp_cls}">{esc(card.group_name)}</span>'
-        f'<span style="color:#64748B;font-weight:600;">{esc(card.time_range)}</span>'
+        f'<span class="zc-card-time">{esc(card.time_range)}</span>'
         f"</div>"
         f'<div class="zc-card-title">{esc(card.title)}</div>'
         f'<div class="zc-card-person">{instructor_text}</div>'
@@ -252,75 +231,113 @@ def render_timetable_workspace_tab(
     diagnostic: DiagnosticSummary,
     pending_proposal: ScheduleProposal | None,
 ) -> None:
-    """Render Tab 1: Filters, Diagnostic bar, Staged Banner, Weekly Grid, and Co-Pilot Trace Strip."""
-    esc = html.escape
-
-    # 1. Filter & Diagnostic Control Row
-    view_options: list[tuple[str, str]] = [("ALL", "View: All Department")]
+    """Render the weekly timetable: filters, day grid, and secondary checks."""
+    view_options: list[tuple[str, str]] = [("ALL", "Everyone")]
     for g in active_state.groups:
         view_options.append((f"GROUP:{g.id}", f"Section: {g.name} (Size {g.size})"))
     for p in active_state.people:
-        view_options.append((f"PERSON:{p.id}", f"Faculty: {p.name} ({p.role})"))
+        view_options.append((f"PERSON:{p.id}", f"Teacher: {p.name} ({p.role})"))
     for r in active_state.resources:
-        view_options.append((f"RESOURCE:{r.id}", f"Resource: {r.name} (Cap {r.capacity})"))
+        view_options.append((f"RESOURCE:{r.id}", f"Room / equipment: {r.name} (Cap {r.capacity})"))
 
-    f_col1, f_col2, f_col3, f_col4 = st.columns([2.1, 1.2, 2.0, 1.1])
+    f_col1, f_col2, f_col3 = st.columns([1.7, 3.3, 1.1], vertical_alignment="bottom")
     with f_col1:
         selected_view = st.selectbox(
-            "Filter View",
+            "Show timetable for",
             options=[opt[0] for opt in view_options],
             format_func=lambda k: dict(view_options).get(k, k),
             key="zc_timetable_view_filter",
-            label_visibility="collapsed",
         )
     with f_col2:
-        cap_options = [0, 25, 35, 50, 80]
-        min_cap = st.selectbox(
-            "Min Room Capacity",
-            options=cap_options,
-            format_func=lambda c: "Capacity: Any" if c == 0 else f"Cap >= {c}",
-            key="zc_timetable_min_cap",
-            label_visibility="collapsed",
-        )
-    with f_col3:
         # A workspace switch can leave days selected that the new institution lacks.
         allowed_days = working_day_values(active_state.profile)
         stored_days = st.session_state.get("zc_timetable_days")
         if stored_days is not None and not set(stored_days) <= set(allowed_days):
             del st.session_state["zc_timetable_days"]
         selected_day_vals = st.multiselect(
-            "Academic Days",
+            "Days",
             options=working_day_values(active_state.profile),
             default=working_day_values(active_state.profile),
             key="zc_timetable_days",
-            label_visibility="collapsed",
             placeholder=f"All Days ({working_week_label(active_state.profile)})",
         )
-    with f_col4:
+    with f_col3:
+        with st.popover("More filters", width="stretch"):
+            cap_options = [0, 25, 35, 50, 80]
+            min_cap = st.selectbox(
+                "Minimum room capacity",
+                options=cap_options,
+                format_func=lambda c: "Any" if c == 0 else f"At least {c}",
+                key="zc_timetable_min_cap",
+            )
+
+    if not active_state.assignments:
+        st.info("No classes are scheduled yet. Open the **Generate** tab above to build the timetable.")
+
+    # Weekly grid: one scrollable CSS grid so narrow screens never squeeze day columns.
+    chosen_days = (
+        [DayOfWeek(d) for d in selected_day_vals]
+        if selected_day_vals
+        else list(active_state.profile.working_days)
+    )
+    grid_columns = build_timetable_grid(
+        active_state,
+        pending_proposal=pending_proposal,
+        view_filter=selected_view,
+        selected_days=chosen_days,
+        min_room_capacity=int(min_cap),
+    )
+    st.markdown(_render_week_grid_html(active_state, grid_columns), unsafe_allow_html=True)
+
+    _render_timetable_checks(diagnostic)
+
+
+def _render_week_grid_html(
+    active_state: ScheduleState, grid_columns: list[DayColumnView]
+) -> str:
+    """Build the week grid as one HTML block (no blank lines, so Markdown keeps it raw)."""
+    esc = html.escape
+    day_parts: list[str] = []
+    for col_view in grid_columns:
+        staged_note = (
+            f" &middot; <strong class='zc-day-staged'>+{col_view.staged_count} staged</strong>"
+            if col_view.staged_count > 0
+            else ""
+        )
+        break_note = "".join(
+            f" &middot; {esc(brk.name)}"
+            for brk in active_state.profile.breaks_for_day(col_view.day)
+        )
+        noun = "class" if col_view.session_count == 1 else "classes"
+        cards = "".join(_render_card_html(card) for card in col_view.cards)
+        if not any(card.kind != "jummah" for card in col_view.cards):
+            cards += '<div class="zc-day-empty">No classes in this view.</div>'
+        day_parts.append(
+            f'<div class="zc-day-column"><div class="zc-day-header">'
+            f'<div class="zc-day-title">{esc(col_view.day_name)}</div>'
+            f'<div class="zc-day-meta">{col_view.session_count} {noun}{staged_note}{break_note}</div>'
+            f"</div>{cards}</div>"
+        )
+    return (
+        f'<div class="zc-week-grid" style="--zc-days:{max(1, len(day_parts))};">'
+        f'{"".join(day_parts)}</div>'
+    )
+
+
+def _render_timetable_checks(diagnostic: DiagnosticSummary) -> None:
+    """Secondary diagnostics: validator status, on-demand run, and the latest report."""
+    esc = html.escape
+    st.divider()
+    c_status, c_run = st.columns([4, 1.4], vertical_alignment="center")
+    with c_run:
         if st.button("Run Diagnostic", key="btn_run_diagnostic", width="stretch"):
             diagnostic = trigger_diagnostic()
-
-    # Diagnostic summary pills row
-    diag_pill_cls = f"zc-pill zc-pill-{diagnostic.status_tone}"
-    last_turn: AgentTurnResult | None = st.session_state.get("zc_last_turn_result")
-    solver_pill_html = ""
-    if last_turn is not None and last_turn.trace.solver_statuses:
-        latest_solver = last_turn.trace.solver_statuses[-1]
-        solver_pill_html = (
-            f'<span class="zc-pill zc-pill-green">'
-            f"OR-Tools CP-SAT: {esc(latest_solver)} ({last_turn.trace.total_duration_ms:.0f}ms)"
-            f"</span> &nbsp;"
+    with c_status:
+        st.markdown(
+            f'<span class="zc-pill zc-pill-{diagnostic.status_tone}">'
+            f"Timetable check: {esc(diagnostic.status_label)}</span>",
+            unsafe_allow_html=True,
         )
-
-    st.markdown(
-        f'<div style="margin-bottom:0.65rem;">'
-        f"{solver_pill_html}"
-        f'<span class="{diag_pill_cls}">Deterministic Validator: {esc(diagnostic.status_label)}</span>'
-        f' &nbsp;<span class="zc-pill zc-pill-slate">'
-        f"{len(diagnostic.validation_result.checked_constraints)} Invariants Checked</span>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
 
     if st.session_state.get("zc_last_diagnostic") is not None:
         last_diag: DiagnosticSummary = st.session_state["zc_last_diagnostic"]
@@ -345,128 +362,139 @@ def render_timetable_workspace_tab(
                 "Checked constraints: " + ", ".join(last_diag.validation_result.checked_constraints)
             )
 
-    # 2. Staged Proposal Banner (Amber card when PENDING proposal exists)
-    render_staged_proposal_banner(active_state, pending_proposal)
 
-    # 3. Weekly Timetable Grid
-    chosen_days = (
-        [DayOfWeek(d) for d in selected_day_vals]
-        if selected_day_vals
-        else list(active_state.profile.working_days)
-    )
-    grid_columns = build_timetable_grid(
-        active_state,
-        pending_proposal=pending_proposal,
-        view_filter=selected_view,
-        selected_days=chosen_days,
-        min_room_capacity=int(min_cap),
+def render_overview_tab(
+    active_state: ScheduleState,
+    diagnostic: DiagnosticSummary,
+    pending_proposal: ScheduleProposal | None,
+    *,
+    has_recovery_options: bool = False,
+) -> None:
+    """Landing page: the AI command box first, then a short workspace summary."""
+    render_assistant_section()
+    st.divider()
+    _render_workspace_summary(
+        active_state, diagnostic, pending_proposal, has_recovery_options
     )
 
-    day_cols = st.columns(len(grid_columns))
-    for col_widget, col_view in zip(day_cols, grid_columns):
-        with col_widget:
-            staged_note = (
-                f" &middot; <strong style='color:#B45309;'>+{col_view.staged_count} Staged</strong>"
-                if col_view.staged_count > 0
-                else ""
-            )
-            jummah_note = "".join(
-                f" &middot; {esc(brk.name)}"
-                for brk in active_state.profile.breaks_for_day(col_view.day)
-            )
-            st.markdown(
-                f'<div class="zc-day-header">'
-                f'<div class="zc-day-title">{esc(col_view.day_name)}</div>'
-                f'<div class="zc-day-meta">{col_view.session_count} Sessions{staged_note}{jummah_note}</div>'
-                f"</div>",
-                unsafe_allow_html=True,
-            )
-            non_jummah = [c for c in col_view.cards if c.kind != "jummah"]
-            for card in col_view.cards:
-                st.markdown(_render_card_html(card), unsafe_allow_html=True)
-            if not non_jummah:
-                st.caption("No classes scheduled in current filter.")
 
-    # 4. Dark-Navy ZeroClash Autonomous Co-Pilot & Execution Trace Strip
-    render_copilot_section()
+def _render_workspace_summary(
+    active_state: ScheduleState,
+    diagnostic: DiagnosticSummary,
+    pending_proposal: ScheduleProposal | None,
+    has_recovery_options: bool,
+) -> None:
+    """Three plain status cards and one line describing the workspace."""
+    st.markdown("#### At a glance")
+    if diagnostic.hard_conflict_errors:
+        health = f"{len(diagnostic.hard_conflict_errors)} clash(es) found"
+    elif diagnostic.unscheduled_activity_ids:
+        health = f"{len(diagnostic.unscheduled_activity_ids)} class(es) not scheduled"
+    else:
+        health = diagnostic.status_label
+    waiting = (
+        pending_proposal is not None
+        and pending_proposal.status == ProposalStatus.PENDING
+        and pending_proposal.base_revision == active_state.revision_number
+    )
+    cards = (
+        ("Classes scheduled", f"{diagnostic.scheduled_count} of {diagnostic.total_activities}"),
+        ("Timetable check", health),
+        (
+            "Waiting for your approval",
+            "1 change"
+            if waiting
+            else ("Recovery options in Operations" if has_recovery_options else "Nothing"),
+        ),
+    )
+    for column, (label, value) in zip(st.columns(len(cards)), cards):
+        with column:
+            with st.container(border=True):
+                st.caption(label)
+                st.markdown(f"**{value}**")
+    st.caption(
+        f"{len(active_state.groups)} sections · {len(active_state.people)} teachers · "
+        f"{len(active_state.resources)} rooms and equipment · "
+        f"Working week {working_week_label(active_state.profile)}"
+    )
 
 
-def render_copilot_section() -> None:
-    """Render the dark-navy Co-Pilot banner, real execution trace strip, plain chat, and prompt input."""
-    esc = html.escape
+def render_assistant_section() -> None:
+    """The single AI command box, the conversation, and secondary technical details."""
     settings: Settings = st.session_state["zc_settings"]
     readiness = check_client_readiness(settings)
-    mode: AgentExecutionMode = st.session_state["zc_execution_mode"]
+    agent_session: AgentSessionState = st.session_state["zc_agent_session"]
+
+    st.markdown("#### Ask ZeroClash")
+    st.caption(
+        "Describe what you need in English or Roman Urdu: build a timetable, add a class, "
+        "or fix a disruption."
+    )
+    if not readiness.ready:
+        st.warning(
+            "The AI assistant needs GEMINI_API_KEY. Setup, Timetable and Operations work "
+            "without it and use the same scheduler and safety checks."
+        )
+
+    with st.form("zc_copilot_prompt_form", clear_on_submit=True):
+        prompt_input = st.text_area(
+            "What do you need?",
+            placeholder=(
+                'For example: "Create the weekly timetable for First Year ICS" or '
+                '"Sir Bilal Wednesday ko available nahi hain, unki classes reschedule karein."'
+            ),
+            height=110,
+            label_visibility="collapsed",
+            key="zc_copilot_text_input",
+        )
+        allow_replace = st.checkbox(
+            "Authorize the agent to replace the active workspace for this instruction",
+            key="zc_ai_replace_auth",
+        )
+        submitted = st.form_submit_button("Ask ZeroClash", type="primary")
+        if submitted and prompt_input.strip():
+            with st.spinner("Running ZeroClash agent, OR-Tools solver, and deterministic validator..."):
+                dispatch_agent_prompt(
+                    prompt_input, allow_workspace_replace_authorized=allow_replace
+                )
+            st.rerun()
+    st.caption(
+        f"AI calls used this session: {agent_session.api_calls_used} of "
+        f"{agent_session.max_api_calls}"
+    )
+
+    # Render conversation messages plainly (never gating UI behavior on clarification_needed).
+    messages: list[dict[str, str]] = st.session_state.get("zc_chat_messages", [])
+    if messages:
+        with st.container(border=True):
+            for msg in messages[-8:]:
+                with st.chat_message(msg["role"]):
+                    st.write(msg["content"])
+
     last_turn: AgentTurnResult | None = st.session_state.get("zc_last_turn_result")
-
-    ready_chip_cls = "zc-trace-chip zc-trace-chip-ok" if readiness.ready else "zc-trace-chip zc-trace-chip-warn"
-    ready_text = (
-        f"READY ({readiness.model_name})"
-        if readiness.ready
-        else "API KEY MISSING (Manual Forms Active)"
-    )
-
-    trace_chips_html = ""
     if last_turn is not None:
-        tb = format_trace_badges(last_turn)
-        act_cls = f"zc-trace-chip zc-trace-chip-{tb['action_tone']}"
-        val_cls = (
-            "zc-trace-chip zc-trace-chip-ok"
-            if tb["validator_text"].startswith("PASS")
-            else (
-                "zc-trace-chip zc-trace-chip-err"
-                if tb["validator_text"].startswith("FAIL")
-                else "zc-trace-chip"
-            )
-        )
-        partial_chip = (
-            '<span class="zc-trace-chip zc-trace-chip-warn">Partial Completion: True</span>'
-            if tb["partial_completion"]
-            else ""
-        )
-        trace_chips_html = (
-            f'<div class="zc-trace-row">'
-            f'<span class="zc-trace-chip zc-trace-chip-ok">OR-Tools Solver: {esc(tb["solver_text"])}</span>'
-            f'<span class="{val_cls}">Deterministic Validator: {esc(tb["validator_text"])}</span>'
-            f'<span class="{act_cls}">Action: {esc(tb["action_text"])}</span>'
-            f'<span class="zc-trace-chip">Model: {esc(tb["model_label"])}</span>'
-            f'<span class="zc-trace-chip">Tools: {tb["tool_call_count"]} &middot; {tb["duration_ms"]}ms</span>'
-            f"{partial_chip}"
-            f"</div>"
-        )
+        _render_agent_trace(last_turn)
 
-    st.markdown(
-        f"""
-        <div class="zc-copilot-banner">
-            <div class="zc-copilot-header">
-                <div>
-                    <div class="zc-copilot-title">ZeroClash Autonomous Co-Pilot</div>
-                    <div class="zc-copilot-sub">
-                        CP-SAT Multi-Constraint Scheduler &middot; English &amp; Roman Urdu &middot; Mode: {esc(mode.upper())}
-                    </div>
-                </div>
-                <div>
-                    <span class="{ready_chip_cls}">{esc(ready_text)}</span>
-                </div>
-            </div>
-            {trace_chips_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
-    if last_turn is not None:
-        with st.expander(
-            f"Agent Execution Trace ({last_turn.trace.tool_call_count} tool call(s), "
-            f"mode={last_turn.execution_mode}, rounds={last_turn.trace.model_round_count})"
-        ):
-            t_meta = {
+def _render_agent_trace(last_turn: AgentTurnResult) -> None:
+    """One plain outcome line, with the full execution trace tucked into an expander."""
+    tb = format_trace_badges(last_turn)
+    st.caption(f"Last request: {tb['action_text']} · Safety check: {tb['validator_text']}")
+    with st.expander("Technical details"):
+        partial = " · Partial completion" if tb["partial_completion"] else ""
+        st.caption(
+            f"Solver: {tb['solver_text']} · Model: {tb['model_label']} · "
+            f"Tools: {tb['tool_call_count']} · {tb['duration_ms']}ms{partial}"
+        )
+        st.json(
+            {
                 "execution_mode": last_turn.execution_mode,
                 "status": last_turn.status,
                 "model_name": last_turn.trace.model_name,
                 "succeeded_model_name": last_turn.trace.succeeded_model_name,
                 "used_fallback_model": last_turn.trace.used_fallback_model,
                 "interaction_mode": last_turn.trace.interaction_mode,
+                "model_round_count": last_turn.trace.model_round_count,
                 "solver_statuses": last_turn.trace.solver_statuses,
                 "validation_outcomes": last_turn.trace.validation_outcomes,
                 "committed_revisions": last_turn.committed_revisions,
@@ -478,72 +506,40 @@ def render_copilot_section() -> None:
                 "session_calls_used": last_turn.trace.session_calls_used,
                 "errors": last_turn.trace.errors,
             }
-            st.json(t_meta)
-            if last_turn.trace.tool_calls:
-                st.markdown("**Tool Call Pipeline**")
-                st.dataframe(
-                    [
-                        {
-                            "Call ID": tc.call_id,
-                            "Tool": tc.tool_name,
-                            "Succeeded": tc.succeeded,
-                            "Solver": tc.solver_status or "—",
-                            "Validated": tc.validation_passed if tc.validation_passed is not None else "—",
-                            "Committed": tc.committed,
-                            "Rev": tc.committed_revision or "—",
-                            "Approval Hold": tc.requires_human_approval,
-                            "Duration (ms)": round(tc.duration_ms, 1),
-                            "Error": tc.error or "—",
-                        }
-                        for tc in last_turn.trace.tool_calls
-                    ],
-                    width="stretch",
-                    hide_index=True,
-                )
-
-    # Render conversation messages plainly (never gating UI behavior on clarification_needed).
-    messages: list[dict[str, str]] = st.session_state.get("zc_chat_messages", [])
-    if messages:
-        with st.container(border=True):
-            for msg in messages[-8:]:
-                with st.chat_message(msg["role"]):
-                    st.write(msg["content"])
-
-    with st.form("zc_copilot_prompt_form", clear_on_submit=True):
-        p_col1, p_col2 = st.columns([4.5, 1.1])
-        with p_col1:
-            prompt_input = st.text_input(
-                "Scheduling Instruction",
-                placeholder=(
-                    'Instruct ZeroClash in English or Roman Urdu (e.g., "Add a lab for one '
-                    'section on Tuesday" or "Sir Bilal Wednesday ko available nahi hain...")'
-                ),
-                label_visibility="collapsed",
-                key="zc_copilot_text_input",
-            )
-        with p_col2:
-            submitted = st.form_submit_button(
-                "Execute Instruction",
-                type="primary",
+        )
+        if last_turn.trace.tool_calls:
+            st.markdown("**Tool Call Pipeline**")
+            st.dataframe(
+                [
+                    {
+                        "Call ID": tc.call_id,
+                        "Tool": tc.tool_name,
+                        "Succeeded": tc.succeeded,
+                        "Solver": tc.solver_status or "—",
+                        "Validated": tc.validation_passed if tc.validation_passed is not None else "—",
+                        "Committed": tc.committed,
+                        "Rev": tc.committed_revision or "—",
+                        "Approval Hold": tc.requires_human_approval,
+                        "Duration (ms)": round(tc.duration_ms, 1),
+                        "Error": tc.error or "—",
+                    }
+                    for tc in last_turn.trace.tool_calls
+                ],
                 width="stretch",
+                hide_index=True,
             )
-        if submitted and prompt_input.strip():
-            with st.spinner("Running ZeroClash agent, OR-Tools solver, and deterministic validator..."):
-                dispatch_agent_prompt(prompt_input)
-            st.rerun()
 
 
-def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
-    """Render Tab 2: Complete Timetable Generator (with overwrite guard) & Real BSCS Catalog."""
+def render_generator_section(active_state: ScheduleState) -> None:
+    """Render the complete timetable generator with its overwrite guard."""
     service: SchedulerService = st.session_state["zc_service"]
     execution_mode: AgentExecutionMode = st.session_state["zc_execution_mode"]
     allow_move_auth: bool = bool(st.session_state.get("zc_allow_move_others_authorized", False))
 
-    st.markdown("#### Complete Timetable Generator (`OperationType.GENERATE`)")
+    st.markdown("#### Generate the timetable")
     st.caption(
-        "Solves all required department courses, labs, and seminars together in a single OR-Tools CP-SAT "
-        "optimization and independently validates every hard constraint before committing. Existing assigned "
-        "timetables are never overwritten unless explicitly authorized below."
+        "Schedules all courses, labs and seminars together and checks every hard rule before "
+        "saving. An existing timetable is never overwritten unless you authorize it below."
     )
 
     slot_opts = build_slot_options()
@@ -565,8 +561,8 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
         with g_col2:
             st.info(
                 f"Current schedule has **{len(active_state.assignments)}/{len(active_state.activities)}** "
-                "activities assigned. Use sidebar *Clear to Unscheduled Catalog* for a clean zero-assignment "
-                "start, or check replacement authorization below to regenerate over existing placements."
+                "activities assigned. For a clean zero-assignment start, open sidebar *Reset & demo data* "
+                "and use *Clear to Unscheduled Catalog*, or check replacement authorization below to regenerate over existing placements."
             )
             # Safeguard #4: Never overwrite an assigned timetable without explicit authorization.
             replace_existing = st.checkbox(
@@ -627,8 +623,11 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
             except Exception as exc:
                 st.error(f"Invalid generation request: {exc}")
 
-    st.divider()
-    st.markdown("#### Academic Catalog (Read-Only Live State)")
+
+
+def render_catalog_section(active_state: ScheduleState) -> None:
+    """Render the read-only catalog of the active workspace."""
+    st.caption("What the active workspace contains. This view is read-only.")
     cat_t1, cat_t2, cat_t3, cat_t4 = st.tabs(
         [
             f"Courses & Labs ({len(active_state.activities)})",
@@ -693,7 +692,7 @@ def render_generator_and_catalog_tab(active_state: ScheduleState) -> None:
 
 
 def render_manual_operations_tab(active_state: ScheduleState) -> None:
-    """Render Tab 3: Deterministic ADD, UPDATE, and REPAIR forms enforcing movement safety."""
+    """Render deterministic ADD, UPDATE, and REPAIR forms enforcing movement safety."""
     service: SchedulerService = st.session_state["zc_service"]
     execution_mode: AgentExecutionMode = st.session_state["zc_execution_mode"]
     allow_move_auth: bool = bool(st.session_state.get("zc_allow_move_others_authorized", False))
@@ -716,10 +715,8 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
     ]
 
     st.caption(
-        f"Active Mode: **{execution_mode.upper()}** · "
-        f"Unrelated Movement Authorized: **{allow_move_auth}**. "
-        "All manual forms validate via Pydantic, solve with OR-Tools CP-SAT, check every hard invariant, "
-        "and enforce identical movement-authorization rules as the autonomous agent."
+        "Add, change or repair one class yourself. These forms use the same scheduler, safety "
+        "checks and movement permissions as the AI assistant."
     )
 
     op_tab_add, op_tab_upd, op_tab_rep = st.tabs(
@@ -982,15 +979,12 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
 
 
 def render_history_and_export_tab(active_state: ScheduleState) -> None:
-    """Render Tab 4: Immutable Revision Audit Log + Real CSV & Printable HTML Exports."""
+    """Render the immutable revision audit log plus CSV and printable HTML exports."""
     repo: LocalJsonRepository = st.session_state["zc_repository"]
     history_entries = repo.list_history()
 
-    st.markdown("#### Schedule Export Center")
-    st.caption(
-        "Export the committed active schedule using verified local formatters (stdlib CSV and "
-        "self-contained printable HTML including every configured break)."
-    )
+    st.markdown("#### Export")
+    st.caption("Download the saved timetable. The printable page includes every configured break.")
 
     csv_payload = export_timetable_csv(active_state)
     html_payload = export_printable_timetable_html(active_state)
@@ -1025,41 +1019,99 @@ def render_history_and_export_tab(active_state: ScheduleState) -> None:
         st.dataframe(rows, width="stretch", hide_index=True)
 
 
+def _render_operations_settings_note() -> None:
+    """State the current approval and movement settings in plain words."""
+    mode: AgentExecutionMode = st.session_state["zc_execution_mode"]
+    approval = (
+        "changes that pass every check and stay within your permissions are saved automatically"
+        if mode == "autonomous"
+        else "every change waits for your approval"
+    )
+    movement = (
+        "allowed"
+        if st.session_state.get("zc_allow_move_others_authorized", False)
+        else "not allowed without your approval"
+    )
+    st.info(
+        f"**Current settings:** {approval}. Moving unrelated classes is {movement}. "
+        "Change these in the sidebar."
+    )
+
+
+def _is_recovery_option(proposal: ScheduleProposal | None) -> bool:
+    """True when the proposal is one of the options listed in the open recovery result."""
+    plan = st.session_state.get("zc_recovery_plan")
+    return (
+        proposal is not None
+        and plan is not None
+        and any(o.proposal_id == proposal.proposal_id for o in plan.alternatives)
+    )
+
+
 def render_main_workspace(
     active_state: ScheduleState,
     diagnostic: DiagnosticSummary,
     pending_proposal: ScheduleProposal | None,
 ) -> None:
-    """Render the header, status notifications, and the seven workspace sections."""
+    """Render the header, notifications, pending approval, and the four main sections."""
     render_top_header_bar(active_state)
     _render_status_banner()
+    # Above the sections so a held change is visible wherever the request came from.
+    # Recovery options are reviewed on their own cards in Operations, so promoting one of
+    # them here would offer to commit an arbitrary option; its preview stays with the grid.
+    recovery_preview = _is_recovery_option(pending_proposal)
+    held_proposal = None if recovery_preview else pending_proposal
+    render_staged_proposal_banner(active_state, held_proposal)
 
-    setup, structure, faculty, builder, workspace, live, history = st.tabs(
-        [
-            "Institution Setup",
-            "Academic Structure",
-            "Faculty & Resources",
-            "AI Timetable Builder",
-            "Timetable Workspace",
-            "Live Operations",
-            "History & Export",
-        ]
+    overview, setup, timetable, operations = st.tabs(
+        ["Overview", "Setup", "Timetable", "Operations"]
     )
+    with overview:
+        render_overview_tab(
+            active_state, diagnostic, held_proposal, has_recovery_options=recovery_preview
+        )
     with setup:
-        render_institution_setup_tab(active_state)
-    with structure:
-        render_academic_structure_tab(active_state)
-    with faculty:
-        render_faculty_resources_tab(active_state)
-    with builder:
-        render_ai_builder_section(active_state)
-        render_generator_and_catalog_tab(active_state)
-    with workspace:
-        render_timetable_workspace_tab(active_state, diagnostic, pending_proposal)
-    with live:
-        render_live_operations_section(active_state)
-        st.divider()
-        st.markdown("#### Manual Operations")
-        render_manual_operations_tab(active_state)
-    with history:
-        render_history_and_export_tab(active_state)
+        st.caption(
+            "Follow the steps in order. Steps 1-3 edit a draft; nothing changes until you "
+            "create the workspace in step 4."
+        )
+        institution, sections, resources, review = st.tabs(
+            [
+                "1. Institution",
+                "2. Sections",
+                "3. Teachers, Rooms & Subjects",
+                "4. Review & Create",
+            ]
+        )
+        with institution:
+            render_institution_setup_tab(active_state)
+        with sections:
+            render_academic_structure_tab(active_state)
+        with resources:
+            render_faculty_resources_tab(active_state)
+        with review:
+            render_review_and_create_section(active_state)
+    with timetable:
+        week, generate, catalog, history = st.tabs(
+            ["Weekly View", "Generate", "Catalog", "History & Export"]
+        )
+        with week:
+            if recovery_preview:
+                st.caption(
+                    "Previewing one recovery option. Compare all options in Operations."
+                )
+                render_staged_proposal_banner(active_state, pending_proposal)
+            render_timetable_workspace_tab(active_state, diagnostic, pending_proposal)
+        with generate:
+            render_generator_section(active_state)
+        with catalog:
+            render_catalog_section(active_state)
+        with history:
+            render_history_and_export_tab(active_state)
+    with operations:
+        _render_operations_settings_note()
+        incident, manual = st.tabs(["Report an Incident", "Manual Changes"])
+        with incident:
+            render_live_operations_section(active_state)
+        with manual:
+            render_manual_operations_tab(active_state)

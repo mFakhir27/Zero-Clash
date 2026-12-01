@@ -4,9 +4,25 @@ STITCH_DASHBOARD_CSS = """
 <style>
 /* Clean dashboard spacing & typography */
 .block-container {
-    padding-top: 1.4rem;
-    padding-bottom: 2rem;
+    padding-top: 2.6rem;
+    padding-bottom: 3rem;
     max-width: 1440px;
+    padding-left: 2.5rem;
+    padding-right: 2.5rem;
+}
+
+/* Phones: keep the narrower default gutters */
+@media (max-width: 640px) {
+    .block-container { padding-left: 1rem; padding-right: 1rem; }
+}
+
+/* Buttons and tabs wrap only between words */
+.stButton button p,
+.stDownloadButton button p,
+.stFormSubmitButton button p,
+button[data-baseweb="tab"] p {
+    word-break: normal;
+    overflow-wrap: normal;
 }
 
 /* Status pills & badges */
@@ -20,6 +36,7 @@ STITCH_DASHBOARD_CSS = """
     font-weight: 600;
     line-height: 1.2;
     letter-spacing: 0.01em;
+    white-space: nowrap;
 }
 .zc-pill-green {
     background: #DCFCE7;
@@ -95,6 +112,26 @@ STITCH_DASHBOARD_CSS = """
     margin-right: 0.5rem;
 }
 
+/* Week grid: day columns keep a readable width and scroll sideways when needed */
+.zc-week-grid {
+    display: grid;
+    grid-template-columns: repeat(var(--zc-days), minmax(9.4rem, 1fr));
+    gap: 0.65rem;
+    overflow-x: auto;
+    padding-bottom: 0.5rem;
+}
+.zc-day-column {
+    min-width: 0;
+    overflow-wrap: break-word;
+    word-break: normal;
+}
+.zc-day-staged { color: #B45309; }
+.zc-day-empty {
+    font-size: 0.76rem;
+    color: #64748B;
+    padding: 0.2rem 0.1rem;
+}
+
 /* Timetable cards */
 .zc-day-header {
     background: #F1F5F9;
@@ -139,11 +176,17 @@ STITCH_DASHBOARD_CSS = """
 
 .zc-card-top {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     gap: 0.3rem;
     font-size: 0.72rem;
     margin-bottom: 0.25rem;
+}
+.zc-card-time {
+    color: #64748B;
+    font-weight: 600;
+    white-space: nowrap;
 }
 .zc-group-badge {
     background: #EFF6FF;
@@ -170,6 +213,8 @@ STITCH_DASHBOARD_CSS = """
 }
 .zc-card-footer {
     display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
     justify-content: space-between;
     align-items: center;
     font-size: 0.72rem;
@@ -197,64 +242,6 @@ STITCH_DASHBOARD_CSS = """
     font-size: 0.71rem;
     font-weight: 600;
     letter-spacing: 0.02em;
-}
-
-/* Dark-navy Autonomous Co-Pilot & Trace Strip */
-.zc-copilot-banner {
-    background: #0F172A;
-    color: #F8FAFC;
-    border: 1px solid #1E293B;
-    border-radius: 12px;
-    padding: 1rem 1.2rem;
-    margin-top: 0.85rem;
-    margin-bottom: 0.65rem;
-}
-.zc-copilot-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-    margin-bottom: 0.55rem;
-}
-.zc-copilot-title {
-    font-size: 1rem;
-    font-weight: 700;
-    color: #F8FAFC;
-}
-.zc-copilot-sub {
-    font-size: 0.75rem;
-    color: #94A3B8;
-}
-.zc-trace-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-    margin-top: 0.5rem;
-}
-.zc-trace-chip {
-    background: #1E293B;
-    border: 1px solid #334155;
-    color: #E2E8F0;
-    border-radius: 6px;
-    padding: 0.22rem 0.55rem;
-    font-size: 0.74rem;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-.zc-trace-chip-ok {
-    background: #064E3B;
-    border-color: #059669;
-    color: #A7F3D0;
-}
-.zc-trace-chip-warn {
-    background: #78350F;
-    border-color: #D97706;
-    color: #FDE68A;
-}
-.zc-trace-chip-err {
-    background: #7F1D1D;
-    border-color: #DC2626;
-    color: #FECACA;
 }
 </style>
 """

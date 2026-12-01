@@ -30,7 +30,7 @@ def render_sidebar(
 
     with st.sidebar:
         st.markdown("### ZeroClash")
-        st.caption("Autonomous Operational Scheduling Agent")
+        st.caption("Timetable scheduling assistant")
 
         st.markdown(
             f"""
@@ -51,10 +51,10 @@ def render_sidebar(
             unsafe_allow_html=True,
         )
 
-        st.markdown("**EXECUTION MODE**")
+        st.markdown("**Approval mode**")
         mode_labels = {
-            "autonomous": "Autonomous (Default) — Auto-commit verified fixes",
-            "approval": "Human Approval — Stage proposals for sign-off",
+            "autonomous": "Autonomous (default): save changes that pass all checks",
+            "approval": "Human approval: hold every change for sign-off",
         }
         current_mode = st.session_state.get("zc_execution_mode", "autonomous")
         selected_mode = st.radio(
@@ -67,7 +67,7 @@ def render_sidebar(
         )
         st.session_state["zc_execution_mode"] = selected_mode
 
-        st.markdown("**OPERATIONAL SAFETY**")
+        st.markdown("**Permissions**")
         authorized = st.checkbox(
             "Authorize moving unrelated classes",
             value=bool(st.session_state.get("zc_allow_move_others_authorized", False)),
@@ -81,7 +81,18 @@ def render_sidebar(
         st.session_state["zc_allow_move_others_authorized"] = bool(authorized)
 
         st.divider()
+        _render_reset_tools(active_state, repo, sched_acts)
+        _render_demo_prompts(active_state)
 
+
+def _render_reset_tools(
+    active_state: ScheduleState, repo: LocalJsonRepository, sched_acts: int
+) -> None:
+    """Clear and demo-reset actions, tucked away but kept open while confirming."""
+    confirming = st.session_state.get("zc_confirm_clear_catalog", False) or st.session_state.get(
+        "zc_confirm_reset_seed", False
+    )
+    with st.expander("Reset & demo data", expanded=bool(confirming)):
         # Explicit two-step confirmation for Clear to Unscheduled Catalog (Safeguard #6)
         if not st.session_state.get("zc_confirm_clear_catalog", False):
             if st.button(
@@ -174,11 +185,13 @@ def render_sidebar(
                     st.session_state["zc_confirm_reset_seed"] = False
                     st.rerun()
 
-        st.divider()
-        demos = QUICK_DEMO_PROMPTS if is_demo_workspace(active_state) else ()
-        if demos:
-            st.markdown("**QUICK DEMO PROMPTS**")
-        for demo in demos:
+
+def _render_demo_prompts(active_state: ScheduleState) -> None:
+    """One-click example requests, offered only for the demo workspace."""
+    if not is_demo_workspace(active_state):
+        return
+    with st.expander("Example requests (demo)"):
+        for demo in QUICK_DEMO_PROMPTS:
             if st.button(
                 demo.button_label,
                 key=f"btn_{demo.key}",
@@ -187,10 +200,3 @@ def render_sidebar(
             ):
                 st.session_state["zc_queued_prompt"] = demo.prompt_text
                 st.rerun()
-
-        st.divider()
-        st.caption(
-            f"**{active_state.profile.name}**\n\n"
-            f"{active_state.profile.institution_type.value.title()}\n\n"
-            f"Timezone: `{active_state.timezone}`"
-        )

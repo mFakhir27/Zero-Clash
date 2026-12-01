@@ -505,9 +505,9 @@ def test_streamlit_apptest_interactive_modes_confirmations_approval_and_plain_ch
     assert len(repo.get_active_schedule().assignments) == 10
 
     # Plain chat rendering on clarification_needed (set form input + click submit in same run)
-    at.text_input(key="zc_copilot_text_input").set_value("Add a seminar")
+    at.text_area(key="zc_copilot_text_input").set_value("Add a seminar")
     copilot_submit = next(
-        btn for btn in at.button if btn.label == "Execute Instruction"
+        btn for btn in at.button if btn.label == "Ask ZeroClash"
     )
     copilot_submit.click().run()
     assert not at.exception

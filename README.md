@@ -28,6 +28,22 @@ Run all commands from the repository root using relative paths:
 .\.venv\Scripts\python.exe -m streamlit run src/zeroclash/ui/app.py
 ```
 
+## Finding Your Way Around
+
+The app has four sections. **Overview** opens first.
+
+| Section | What you do there |
+|---|---|
+| **Overview** | Type a request in English or Roman Urdu in **Ask ZeroClash** (needs `GEMINI_API_KEY`) and check the workspace status. |
+| **Setup** | Four steps: **1. Institution**, **2. Sections**, **3. Teachers, Rooms & Subjects**, **4. Review & Create**. |
+| **Timetable** | **Weekly View** (filters, room-size filter under **More filters**, **Run Diagnostic**), **Generate**, **Catalog**, and **History & Export** (revision history, CSV and printable HTML). |
+| **Operations** | **Report an Incident** for checked recovery options, or **Manual Changes** to add, update or repair one class. |
+
+The sidebar holds **Approval mode** and **Authorize moving unrelated classes**, which apply
+across the app. **Reset & demo data** clears placements or loads the BSCS demo (each asks you
+to confirm). **Example requests (demo)** appears only for the demo workspace. A change waiting
+for your approval is shown above all four sections, where you can approve or reject it.
+
 ## Colleges and Universities
 
 One engine (OR-Tools CP-SAT plus an independent validator) serves both. One institution is
@@ -35,20 +51,23 @@ active at a time; this is **not** multi-tenant. The shipped BSCS department load
 
 To build a new institution without a Gemini key:
 
-1. **Institution Setup**: click *Start a new empty draft*, then save the type, name, working days, hours and breaks.
-2. **Academic Structure**: add sections with student counts.
-3. **Faculty & Resources**: add instructors, rooms, and subject requirements. Availability must be stated.
-4. **AI Timetable Builder**: confirm replacement if asked, click *Create Institution Workspace*, then *Generate Complete Timetable*.
-5. **Live Operations**: report an incident, review the verified options, and commit one.
+1. **Setup > 1. Institution**: click *Start a new empty draft*, then save the type, name, working days, hours and breaks with *Save Institution Profile*.
+2. **Setup > 2. Sections**: add sections with student counts.
+3. **Setup > 3. Teachers, Rooms & Subjects**: add instructors, rooms, and subject requirements. Availability must be stated.
+4. **Setup > 4. Review & Create**: confirm replacement if asked, then click *Create Institution Workspace*.
+5. **Timetable > Generate**: click *Generate Complete Timetable*, then see the result in **Timetable > Weekly View**.
+6. **Operations > Report an Incident**: choose the incident type. For absences, unavailable rooms or equipment, and timetable conflicts, click *Find Recovery Options*, review the verified options, and click *Commit Option* on one. For an extra class or guest lecture, click *Schedule Without Moving Existing Classes*; it follows your approval mode. While recovery options are open, **Timetable > Weekly View** previews one of them.
 
-With `GEMINI_API_KEY` set, the AI box in the builder can do the same from written instructions.
-The agent can replace an existing institution only when you tick the authorization box.
+With `GEMINI_API_KEY` set, **Overview > Ask ZeroClash** can do the same from written instructions.
+The agent can replace an existing institution only when you tick the authorization box, which
+unticks after each request.
 
 **Teacher substitution.** In autonomous mode the agent changes a teacher without asking only
 when the subject permits automatic substitution (off by default), the replacement is on that
 subject's approved list and is free, and a recorded weekly limit covers the new load.
 Otherwise the change stays pending for an administrator. Human Approval mode always waits.
-Grant permission in **Faculty & Resources**; the agent cannot grant it to itself. A recorded
+Grant permission in **Setup > 3. Teachers, Rooms & Subjects > Subject Assignments**; the agent
+cannot grant it to itself. A recorded
 weekly limit also applies to timetable generation. Weekly limits are entered when a
 workspace is built.
 

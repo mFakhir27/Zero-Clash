@@ -7,13 +7,15 @@ so a control that is not connected to working backend code fails here.
 from pathlib import Path
 
 import pytest
+from streamlit.runtime.memory_media_file_storage import MemoryMediaFileStorage
 from streamlit.testing.v1 import AppTest
 
 from zeroclash.config import Settings
 from zeroclash.data import build_cs_department_seed
-from zeroclash.domain import DayOfWeek, InstitutionType
+from zeroclash.domain import DayOfWeek, InstitutionType, ProposalStatus
 from zeroclash.repository import LocalJsonRepository
 from zeroclash.services import SchedulerService
+from zeroclash.ui import export_timetable_csv
 from zeroclash.ui import workspace_draft as wd
 
 APP_PATH = str(Path(__file__).resolve().parents[1] / "src" / "zeroclash" / "ui" / "app.py")
@@ -125,7 +127,7 @@ def test_ui_builds_generates_and_recovers_end_to_end(
     assert len(state.assignments) == 2, _errors(at)
     assert {a.day for a in state.assignments} <= set(state.profile.working_days)
 
-    # Live Operations: the lead is absent on the day of the first class.
+    # Operations: the lead is absent on the day of the first class.
     activity = state.activities[0]
     lead = activity.person_id
     placement = next(a for a in state.assignments if a.activity_id == activity.id)
@@ -146,6 +148,30 @@ def test_ui_builds_generates_and_recovers_end_to_end(
     repaired = repo.get_active_schedule()
     assert repaired.revision_number == revision + 1
     assert next(a for a in repaired.activities if a.id == activity.id).person_id != lead
+
+
+def _tab(at: AppTest, label: str):
+    return next(tab for tab in at.tabs if tab.label == label)
+
+
+def test_ui_has_four_main_sections_with_controls_in_the_right_place(tmp_path: Path) -> None:
+    at, _ = _app(tmp_path)
+    labels = [tab.label for tab in at.tabs]
+    assert labels[0] == "Overview"
+    assert [label for label in labels if label in {"Overview", "Setup", "Timetable", "Operations"}] == [
+        "Overview", "Setup", "Timetable", "Operations",
+    ]
+    assert not {
+        "Institution Setup", "AI Timetable Builder", "Timetable Workspace", "Live Operations",
+    } & set(labels)
+
+    # Exactly one AI command box, and it lives on the landing page.
+    assert [area.key for area in at.text_area] == ["zc_copilot_text_input"]
+    assert _tab(at, "Overview").text_area(key="zc_copilot_text_input") is not None
+    assert _tab(at, "Setup").button(key="btn_create_workspace") is not None
+    assert _tab(at, "Timetable").button(key="btn_run_diagnostic") is not None
+    assert _tab(at, "History & Export") is not None
+    assert _tab(at, "Operations").selectbox(key="zc_incident_type") is not None
 
 
 def test_ui_rejects_unstated_availability_and_unauthorized_subjects(tmp_path: Path) -> None:
@@ -283,8 +309,8 @@ def test_ui_conflict_incident_load_draft_and_ai_button_without_key(tmp_path: Pat
     assert "would drop them" in _errors(at)
 
     # Without an API key the AI button reports the problem and changes nothing.
-    at.text_area(key="zc_ai_builder_text").set_value("Create a college timetable")
-    _submit(at, "Build with AI")
+    at.text_area(key="zc_copilot_text_input").set_value("Create a college timetable")
+    _submit(at, "Ask ZeroClash")
     assert at.session_state["zc_last_turn_result"].status == "error"
     assert repo.get_active_schedule().revision_number == 1
 
@@ -332,3 +358,145 @@ def test_ui_substitution_controls_are_connected(tmp_path: Path) -> None:
     updated = repo.get_active_schedule()
     assert updated.subject_requirements[0].allow_automatic_substitution is True
     assert updated.revision_number == state.revision_number + 1
+
+
+def _approval_buttons(node) -> list[str]:
+    return [b.key for b in node.button if (b.key or "").startswith(("btn_approve_", "btn_reject_"))]
+
+
+def _sections_showing_approval_buttons(at: AppTest) -> list[str]:
+    return [
+        label
+        for label in ("Overview", "Setup", "Timetable", "Operations")
+        if _approval_buttons(_tab(at, label))
+    ]
+
+
+def test_ui_held_change_shows_one_banner_above_all_sections_and_can_be_rejected(
+    tmp_path: Path,
+) -> None:
+    at, repo = _app(tmp_path)
+    at.radio(key="zc_mode_radio").set_value("approval").run()
+    at.selectbox(key="zc_incident_type").set_value("New additional class").run()
+    at.text_input(key="zc_extra_title").set_value("Held Class")
+    at.selectbox(key="zc_extra_instructor").set_value("inst_kamran")
+    at.selectbox(key="zc_extra_group").set_value("grp_bscs_6a")
+    at.selectbox(key="zc_extra_room").set_value("seminar_room")
+    _submit(at, "Schedule Without Moving Existing Classes")
+    assert repo.get_active_schedule().revision_number == 1
+
+    held = at.session_state["zc_pending_proposal_id"]
+    assert _approval_buttons(at) == [f"btn_approve_{held}", f"btn_reject_{held}"]
+    assert _sections_showing_approval_buttons(at) == []  # above the sections
+
+    at.button(key=f"btn_reject_{held}").click().run()
+    assert not at.exception, at.exception
+    assert repo.get_proposal(held).status is ProposalStatus.REJECTED
+    assert repo.get_active_schedule().revision_number == 1
+    assert _approval_buttons(at) == []
+    assert any("Rejected Proposal" in str(item.value) for item in at.info)
+
+
+def test_ui_recovery_options_do_not_raise_a_global_approval_banner(tmp_path: Path) -> None:
+    at, repo = _app(tmp_path)
+    state = repo.get_active_schedule()
+    placement = state.assignments[0]
+    at.selectbox(key="zc_incident_type").set_value("Room unavailable").run()
+    at.selectbox(key="zc_incident_entity").set_value(placement.resource_id).run()
+    at.multiselect(key="zc_incident_days").set_value([placement.day.value])
+    at.selectbox(key="zc_incident_from").set_value(placement.start_slot)
+    at.selectbox(key="zc_incident_to").set_value(placement.end_slot)
+    _submit(at, "Find Recovery Options")
+
+    plan = at.session_state["zc_recovery_plan"]
+    assert plan.has_options, plan.rejected_strategies
+    option_ids = [option.proposal_id for option in plan.alternatives]
+    commit_keys = [
+        b.key for b in _tab(at, "Operations").button if b.label.startswith("Commit Option")
+    ]
+    assert commit_keys == [f"btn_commit_option_{pid}" for pid in option_ids]
+
+    # The option cards are the review surface. The preview banner stays with the weekly
+    # grid, where it can still be rejected, instead of sitting above every section.
+    assert _sections_showing_approval_buttons(at) == ["Timetable"]
+    assert len(_approval_buttons(at)) == 2
+    assert not any(m.value == "**1 change**" for m in at.markdown)
+
+    at.button(key=f"btn_commit_option_{option_ids[0]}").click().run()
+    assert not at.exception, at.exception
+    assert repo.get_active_schedule().revision_number == 2
+    assert _approval_buttons(at) == []
+
+
+def test_ui_history_export_downloads_serve_the_committed_timetable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served: dict[str, bytes] = {}
+    real_load = MemoryMediaFileStorage.load_and_get_id
+
+    def recording_load(self, path_or_data, mimetype, kind, filename=None):
+        if filename:
+            served[filename] = path_or_data
+        return real_load(self, path_or_data, mimetype, kind, filename)
+
+    monkeypatch.setattr(MemoryMediaFileStorage, "load_and_get_id", recording_load)
+    at, repo = _app(tmp_path)
+
+    buttons = _tab(at, "History & Export").get("download_button")
+    assert [b.proto.label for b in buttons] == [
+        "Download Active Timetable CSV (Rev #1)",
+        "Download Printable Timetable HTML (Rev #1)",
+    ]
+    assert all(b.proto.url for b in buttons)
+
+    state = repo.get_active_schedule()
+    csv_bytes = served["zeroclash_timetable_rev_1.csv"]
+    csv_text = csv_bytes.decode("utf-8") if isinstance(csv_bytes, bytes) else csv_bytes
+    assert csv_text == export_timetable_csv(state)
+    assert "zeroclash_printable_rev_1.html" in served
+
+
+def test_ui_reset_confirmations_stay_open_and_cancel_safely(tmp_path: Path) -> None:
+    at, repo = _app(tmp_path)
+
+    def reset_tools():
+        return next(e for e in at.sidebar.expander if e.label == "Reset & demo data")
+
+    assert reset_tools().proto.expanded is False
+    for request, confirm, cancel in (
+        ("btn_req_clear_catalog", "btn_confirm_clear_catalog", "btn_cancel_clear_catalog"),
+        ("btn_req_reset_seed", "btn_confirm_reset_seed", "btn_cancel_reset_seed"),
+    ):
+        at.button(key=request).click().run()
+        assert reset_tools().proto.expanded is True
+        assert reset_tools().button(key=confirm) is not None
+        at.button(key=cancel).click().run()
+        assert not at.exception, at.exception
+        assert reset_tools().proto.expanded is False
+    state = repo.get_active_schedule()
+    assert state.revision_number == 1 and len(state.assignments) == 10
+
+
+def test_ui_demo_access_code_gate_blocks_then_unlocks(tmp_path: Path) -> None:
+    store = tmp_path / "ui_store.json"
+    access_code = "unit-test-gate"
+    at = AppTest.from_file(APP_PATH, default_timeout=60)
+    at.session_state["zc_settings"] = Settings(
+        _env_file=None,
+        gemini_api_key="",
+        zeroclash_local_db_path=store,
+        demo_access_code=access_code,
+    )
+    at.run()
+    assert not at.exception, at.exception
+    assert len(at.tabs) == 0 and len(at.text_area) == 0 and len(at.sidebar.button) == 0
+
+    at.text_input[0].set_value("wrong")
+    _submit(at, "Unlock Workspace")
+    assert "Invalid demo access code" in _errors(at)
+    assert len(at.tabs) == 0
+
+    at.text_input[0].set_value(access_code)
+    _submit(at, "Unlock Workspace")
+    assert at.tabs[0].label == "Overview"
+    assert at.text_area(key="zc_copilot_text_input") is not None
