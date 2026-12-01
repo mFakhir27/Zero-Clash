@@ -508,6 +508,23 @@ def _find_displaced_unrelated_activity_ids(
     )
 
 
+def _is_bulk_delete_proposal(
+    baseline_state: ScheduleState | None,
+    proposal: ScheduleProposal,
+) -> bool:
+    """Return True if a proposal removes or clears all/multiple existing classes or placements."""
+    if baseline_state is None:
+        return False
+    if baseline_state.activities and not proposal.proposed_state.activities:
+        return True
+    if baseline_state.assignments and not proposal.proposed_state.assignments:
+        return True
+    removed = [d for d in proposal.diffs if d.change_type == "REMOVED"]
+    return len(removed) > 1 or (
+        bool(baseline_state.activities) and len(removed) >= len(baseline_state.activities)
+    )
+
+
 class AgentToolExecutor:
     """Safe explicit-allowlist executor connecting Gemini function calls to SchedulerService."""
 
@@ -527,6 +544,8 @@ class AgentToolExecutor:
         self._execution_mode: AgentExecutionMode = execution_mode
         self._allow_move_others_authorized: bool = False
         self._allow_workspace_replace_authorized: bool = False
+        self._preview_only: bool = False
+        self._bulk_delete_guard: bool = False
         self._session: AgentSessionState | None = None
         self._created_proposal_in_turn: ScheduleProposal | None = None
         self._pending_approval_proposal_in_turn: ScheduleProposal | None = None
@@ -564,11 +583,15 @@ class AgentToolExecutor:
         allow_move_others_authorized: bool = False,
         session: AgentSessionState | None = None,
         allow_workspace_replace_authorized: bool = False,
+        preview_only: bool = False,
+        bulk_delete_guard: bool = False,
     ) -> None:
         """Reset per-turn mutation, pending-approval, and idempotency guards for a user turn."""
         self._allow_workspace_replace_authorized = bool(allow_workspace_replace_authorized)
         self._execution_mode = execution_mode or self.default_execution_mode
         self._allow_move_others_authorized = bool(allow_move_others_authorized)
+        self._preview_only = bool(preview_only)
+        self._bulk_delete_guard = bool(bulk_delete_guard)
         self._session = session
         self._created_proposal_in_turn = None
         self._pending_approval_proposal_in_turn = None
@@ -983,6 +1006,62 @@ class AgentToolExecutor:
                 self._pending_approval_proposal_in_turn = proposal_obj
                 self._mutation_count_in_turn += 1
                 raw_result["requires_human_approval"] = True
+                json_payload = sanitize_for_trace(raw_result)
+                self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
+                self._record_executed_call_payload(call_id, json_payload)
+                return ToolInvocationOutcome(
+                    payload=json_payload,
+                    record=self._build_record(
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        arguments_summary=sanitize_for_trace(validated_args),
+                        started=started,
+                        payload=json_payload,
+                    ),
+                    created_proposal=created_proposal_out,
+                )
+
+            # Bulk-deletion guard: never auto-commit a proposal that clears or deletes all classes,
+            # or a mutation issued during an explicit bulk-deletion request, without confirmation.
+            if self._bulk_delete_guard or _is_bulk_delete_proposal(baseline_before, proposal_obj):
+                trace_teacher_changes("approval_required")
+                self._pending_approval_proposal_in_turn = proposal_obj
+                self._mutation_count_in_turn += 1
+                raw_result["committed"] = False
+                raw_result["requires_human_approval"] = True
+                raw_result["authorization_required"] = "bulk_delete_confirmation"
+                raw_result["explanation"] = (
+                    f"{proposal_obj.summary} Proposal '{proposal_obj.proposal_id}' was staged "
+                    "as PENDING confirmation and NOT committed because bulk deletion or clearing "
+                    "of classes/activities requires explicit administrator approval."
+                )
+                json_payload = sanitize_for_trace(raw_result)
+                self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
+                self._record_executed_call_payload(call_id, json_payload)
+                return ToolInvocationOutcome(
+                    payload=json_payload,
+                    record=self._build_record(
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        arguments_summary=sanitize_for_trace(validated_args),
+                        started=started,
+                        payload=json_payload,
+                    ),
+                    created_proposal=created_proposal_out,
+                )
+
+            # Preview guard: when the user asks to preview/see impact before saving, stage as PENDING.
+            if self._preview_only:
+                trace_teacher_changes("approval_required")
+                self._pending_approval_proposal_in_turn = proposal_obj
+                self._mutation_count_in_turn += 1
+                raw_result["committed"] = False
+                raw_result["requires_human_approval"] = True
+                raw_result["authorization_required"] = "preview_before_saving"
+                raw_result["explanation"] = (
+                    f"Preview staged (not committed): {proposal_obj.summary} Proposal "
+                    f"'{proposal_obj.proposal_id}' is PENDING for your review before saving."
+                )
                 json_payload = sanitize_for_trace(raw_result)
                 self._turn_mutation_cache[mutation_fp] = copy.deepcopy(json_payload)
                 self._record_executed_call_payload(call_id, json_payload)
@@ -1498,6 +1577,31 @@ class AgentToolExecutor:
                     "not permitted in Human Approval mode. Ask the administrator to "
                     "create the workspace from the Institution Setup screen, or to switch "
                     "to autonomous execution first."
+                ),
+            }
+        if self._bulk_delete_guard:
+            return {
+                "ok": False,
+                "proposal_created": False,
+                "requires_human_approval": True,
+                "authorization_required": "bulk_delete_confirmation",
+                "error_type": "HumanAuthorizationRequiredError",
+                "error": (
+                    "Bulk deletion or clearing of existing classes/activities cannot run "
+                    "immediately in autonomous mode. Stage a confirmation proposal or use the "
+                    "confirmed UI controls instead."
+                ),
+            }
+        if self._preview_only:
+            return {
+                "ok": False,
+                "proposal_created": False,
+                "requires_human_approval": True,
+                "authorization_required": "preview_before_saving",
+                "error_type": "HumanApprovalRequiredError",
+                "error": (
+                    "Preview-only mode is active for this turn: workspace creation commits "
+                    "directly without a preview proposal, so it was not saved."
                 ),
             }
 

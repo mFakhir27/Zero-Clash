@@ -138,6 +138,139 @@ def _draft_table(collection: str, rows: list[dict[str, Any]]) -> None:
                 st.error(str(exc))
 
 
+def render_csv_bulk_import_panel(active_state: ScheduleState) -> None:
+    """Render an expander inside Setup to upload or paste CSV curriculum rows into the draft."""
+    draft = _draft()
+    profile = draft.get("profile")
+    default_period = (
+        int(profile.get("default_period_slots", 2))
+        if profile
+        else active_state.profile.default_period_slots
+    )
+    day_start = (
+        int(profile.get("day_start_slot", 0))
+        if profile
+        else active_state.profile.day_start_slot
+    )
+    day_end = (
+        int(profile.get("day_end_slot", 20))
+        if profile
+        else active_state.profile.day_end_slot
+    )
+    working_days = (
+        list(profile.get("working_days", []))
+        if profile
+        else [d.value for d in active_state.profile.working_days]
+    )
+
+    with st.expander("Import from CSV (Upload or Paste)", expanded=False):
+        st.caption(
+            "Bulk-import sections, teachers, rooms, and subjects with weekly hours (supports 30+ "
+            "weekly classes cleanly). Save your Institution Profile in Step 1, preview parsed "
+            "counts below, and load into the setup draft."
+        )
+        st.download_button(
+            "Download Sample CSV Template",
+            data=wd.sample_bulk_import_csv(),
+            file_name="zeroclash_setup_template.csv",
+            mime="text/csv",
+            key="btn_csv_sample_download",
+        )
+        input_mode = st.radio(
+            "CSV Source",
+            options=["Upload .csv file", "Paste CSV rows"],
+            horizontal=True,
+            key="zc_csv_input_mode",
+        )
+        csv_text = ""
+        if input_mode == "Upload .csv file":
+            uploaded = st.file_uploader(
+                "Upload CSV file (.csv)",
+                type=["csv"],
+                key="zc_csv_file_uploader",
+            )
+            if uploaded is not None:
+                csv_text = uploaded.getvalue().decode("utf-8", errors="replace")
+        else:
+            csv_text = st.text_area(
+                "Paste CSV rows (include header row)",
+                height=160,
+                placeholder=wd.sample_bulk_import_csv(),
+                key="zc_csv_paste_input",
+            )
+
+        c1, c2 = st.columns(2)
+        with c1:
+            use_std_hours = st.checkbox(
+                "Use institution standard hours when availability column is omitted",
+                value=True,
+                key="zc_csv_use_std_hours",
+            )
+        with c2:
+            replace_entries = st.checkbox(
+                "Replace existing draft sections, teachers, rooms, and subjects",
+                value=True,
+                key="zc_csv_replace_draft",
+            )
+
+        preview: wd.CsvImportPreview | None = None
+        if csv_text.strip():
+            preview = wd.parse_setup_csv(
+                csv_text,
+                use_institution_hours_when_omitted=use_std_hours,
+                default_period_slots=default_period,
+                working_days=working_days,
+                day_start_slot=day_start,
+                day_end_slot=day_end,
+            )
+            st.markdown(
+                f"**CSV Preview:** {preview.sections_count} section(s) · "
+                f"{preview.instructors_count} teacher(s) · {preview.rooms_count} room(s) · "
+                f"{preview.subjects_count} subject(s) · "
+                f"**{preview.total_weekly_classes} weekly class(es)** "
+                f"({preview.total_weekly_hours:g} weekly hrs)"
+            )
+            for warn in preview.warnings:
+                st.warning(warn)
+            if preview.errors:
+                st.error(
+                    "CSV validation errors:\n\n"
+                    + "\n".join(f"- {err}" for err in preview.errors[:20])
+                    + (
+                        f"\n- ... and {len(preview.errors) - 20} more error(s)"
+                        if len(preview.errors) > 20
+                        else ""
+                    )
+                )
+
+        can_load = preview is not None and preview.is_valid
+        if st.button(
+            "Load CSV into Setup Draft",
+            key="btn_load_csv_into_draft",
+            type="primary",
+            disabled=not can_load,
+        ):
+            assert preview is not None
+            try:
+                counts = wd.load_csv_import_into_draft(
+                    draft, preview, replace_existing_entries=replace_entries
+                )
+                next_hint = (
+                    "Save Institution Profile above, then open Step 4 (Review & Create)."
+                    if not draft.get("profile")
+                    else "Open Step 4 (Review & Create) to create the workspace and generate."
+                )
+                _flash(
+                    "success",
+                    f"Loaded {counts['sections']} section(s), {counts['instructors']} teacher(s), "
+                    f"{counts['resources']} room(s), and {counts['subjects']} subject(s) "
+                    f"({counts['weekly_classes']} weekly classes) into the setup draft. {next_hint}",
+                )
+                st.rerun()
+            except ValueError as exc:
+                st.error(f"CSV import failed: {exc}")
+
+
 # ------------------------------------------------------------------ 1. setup
 
 
@@ -164,6 +297,8 @@ def render_institution_setup_tab(active_state: ScheduleState) -> None:
             st.rerun()
         except ValueError as exc:
             st.error(str(exc))
+
+    render_csv_bulk_import_panel(active_state)
 
     with st.form("zc_profile_form"):
         institution_type = st.radio(

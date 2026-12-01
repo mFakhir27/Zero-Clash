@@ -31,6 +31,7 @@ from zeroclash.ui.education_tabs import (
     render_live_operations_section,
     render_review_and_create_section,
 )
+from zeroclash.ui.exports import export_timetable_ics, export_timetable_xlsx
 from zeroclash.ui.onboarding import (
     MAIN_TABS,
     MAIN_TABS_KEY,
@@ -1055,7 +1056,7 @@ def render_manual_operations_tab(active_state: ScheduleState) -> None:
 
 
 def render_history_and_export_tab(active_state: ScheduleState) -> None:
-    """Render the immutable revision audit log plus CSV and printable HTML exports."""
+    """Render the immutable revision audit log plus CSV, HTML, ICS, and XLSX exports."""
     repo: LocalJsonRepository = st.session_state["zc_repository"]
     history_entries = repo.list_history()
 
@@ -1064,6 +1065,8 @@ def render_history_and_export_tab(active_state: ScheduleState) -> None:
 
     csv_payload = export_timetable_csv(active_state)
     html_payload = export_printable_timetable_html(active_state)
+    ics_payload = export_timetable_ics(active_state)
+    xlsx_payload = export_timetable_xlsx(active_state)
 
     e_col1, e_col2 = st.columns(2)
     with e_col1:
@@ -1083,6 +1086,26 @@ def render_history_and_export_tab(active_state: ScheduleState) -> None:
             file_name=f"zeroclash_printable_rev_{active_state.revision_number}.html",
             mime="text/html",
             key="tab4_download_html",
+            width="stretch",
+        )
+
+    e_col3, e_col4 = st.columns(2)
+    with e_col3:
+        st.download_button(
+            label=f"Download iCalendar (.ics) (Rev #{active_state.revision_number})",
+            data=ics_payload,
+            file_name=f"zeroclash_timetable_rev_{active_state.revision_number}.ics",
+            mime="text/calendar",
+            key="tab4_download_ics",
+            width="stretch",
+        )
+    with e_col4:
+        st.download_button(
+            label=f"Download Excel (.xlsx) (Rev #{active_state.revision_number})",
+            data=xlsx_payload,
+            file_name=f"zeroclash_timetable_rev_{active_state.revision_number}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="tab4_download_xlsx",
             width="stretch",
         )
 
