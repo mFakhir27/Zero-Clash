@@ -3,6 +3,7 @@
 from collections.abc import Callable
 import json
 import random
+import re
 import time
 from typing import Any
 
@@ -128,6 +129,45 @@ _GENERATION_PENDING_FOLLOW_UP = (
     "institution, say clearly that no timetable has been generated."
 )
 
+_PREVIEW_BEFORE_SAVING_RE = re.compile(
+    r"(?:"
+    r"\bbefore\s+(?:saving|committing|commit)\b"
+    r"|\b(?:show|see|check|review|preview)\s+(?:me\s+)?(?:the\s+)?impact\b"
+    r"|\bpreview\s+(?:only|first|this|the\s+change|the\s+changes|the\s+impact|before)\b"
+    r"|\bas\s+a\s+preview\b"
+    r"|\bdon['’]?t\s+(?:save|commit)\s+(?:yet|it\s+yet)\b"
+    r"|\bdo\s+not\s+(?:save|commit)\s+(?:yet|it\s+yet)\b"
+    r"|\bwithout\s+(?:saving|committing)\b"
+    r"|\b(?:stage|hold|wait)\s+(?:it\s+)?for\s+(?:approval|review)\b"
+    r"|\blet\s+me\s+(?:review|approve)\s+first\b"
+    r"|\bdry[\s-]+run\b"
+    r"|\b(?:save|commit)\s+karne\s+se\s+pehle\b"
+    r"|\bpehle\s+(?:impact\s+)?(?:dikha|preview)\b"
+    r"|\babhi\s+save\s+na\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_BULK_DELETE_INTENT_RE = re.compile(
+    r"(?:"
+    r"\b(?:delete|remove|clear|wipe|erase|drop|khatam)\s+(?:all|every|the\s+entire|saari|sari|tamam)\s+"
+    r"(?:classes|activities|courses|sessions|timetable|schedule|lectures|labs)\b"
+    r"|\b(?:clear|wipe|empty|erase|delete)\s+(?:the\s+)?(?:entire|whole|full)\s+(?:timetable|schedule|catalog)\b"
+    r"|\bwipe\s+(?:the\s+)?(?:timetable|schedule)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _user_requested_preview_before_saving(user_message: str) -> bool:
+    """Return True when the user explicitly asks to preview or review impact before saving."""
+    return bool(_PREVIEW_BEFORE_SAVING_RE.search(user_message))
+
+
+def _user_requested_bulk_delete(user_message: str) -> bool:
+    """Return True when the user asks to delete or wipe all classes/activities."""
+    return bool(_BULK_DELETE_INTENT_RE.search(user_message))
+
 
 class ZeroClashAgentRuntime:
     """Orchestrates bilingual Gemini Interactions API calls with autonomous or approval execution."""
@@ -208,6 +248,7 @@ class ZeroClashAgentRuntime:
         execution_mode: AgentExecutionMode | None = None,
         allow_move_others_authorized: bool = False,
         allow_workspace_replace_authorized: bool = False,
+        preview_only: bool | None = None,
     ) -> AgentTurnResult:
         """Run one complete user turn through the Gemini Interactions API and approved tools."""
         turn_start = time.perf_counter()
@@ -269,11 +310,20 @@ class ZeroClashAgentRuntime:
                 trace=trace,
             )
 
+        effective_preview_only = (
+            bool(preview_only)
+            if preview_only is not None
+            else _user_requested_preview_before_saving(user_message)
+        )
+        effective_bulk_delete = _user_requested_bulk_delete(user_message)
+
         self.tool_executor.start_new_turn(
             execution_mode=effective_mode,
             allow_move_others_authorized=allow_move_others_authorized,
             session=active_session,
             allow_workspace_replace_authorized=allow_workspace_replace_authorized,
+            preview_only=effective_preview_only,
+            bulk_delete_guard=effective_bulk_delete,
         )
         turn_history_start = len(active_session.history_steps)
         turn_start_interaction_id = active_session.last_interaction_id
@@ -703,6 +753,9 @@ class ZeroClashAgentRuntime:
                         f"{final_text}\n\nZeroClash status check: the institution workspace "
                         "was created, but NO timetable has been generated yet."
                     )
+
+                if effective_bulk_delete and effective_mode == "autonomous" and not trace.committed_revisions:
+                    requires_human_approval = True
 
                 is_clarification = (
                     created_proposal is None

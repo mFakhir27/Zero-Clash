@@ -15,7 +15,13 @@ from zeroclash.data import build_cs_department_seed
 from zeroclash.domain import DayOfWeek, InstitutionType, ProposalStatus
 from zeroclash.repository import LocalJsonRepository
 from zeroclash.services import SchedulerService
-from zeroclash.ui import build_timetable_grid, export_timetable_csv, run_schedule_diagnostic
+from zeroclash.ui import (
+    build_timetable_grid,
+    export_timetable_csv,
+    export_timetable_ics,
+    export_timetable_xlsx,
+    run_schedule_diagnostic,
+)
 from zeroclash.ui import workspace_draft as wd
 from zeroclash.ui.tabs import _render_card_html, _render_hero_html
 from zeroclash.ui.view_models import workspace_origin_label
@@ -448,6 +454,8 @@ def test_ui_history_export_downloads_serve_the_committed_timetable(
     assert [b.proto.label for b in buttons] == [
         "Download Active Timetable CSV (Rev #1)",
         "Download Printable Timetable HTML (Rev #1)",
+        "Download iCalendar (.ics) (Rev #1)",
+        "Download Excel (.xlsx) (Rev #1)",
     ]
     assert all(b.proto.url for b in buttons)
 
@@ -456,6 +464,13 @@ def test_ui_history_export_downloads_serve_the_committed_timetable(
     csv_text = csv_bytes.decode("utf-8") if isinstance(csv_bytes, bytes) else csv_bytes
     assert csv_text == export_timetable_csv(state)
     assert "zeroclash_printable_rev_1.html" in served
+    ics_bytes = served["zeroclash_timetable_rev_1.ics"]
+    ics_text = ics_bytes.decode("utf-8") if isinstance(ics_bytes, bytes) else ics_bytes
+    assert ics_text == export_timetable_ics(state)
+    assert "BEGIN:VEVENT" in ics_text
+    xlsx_bytes = served["zeroclash_timetable_rev_1.xlsx"]
+    assert isinstance(xlsx_bytes, bytes) and xlsx_bytes[:2] == b"PK"
+    assert len(xlsx_bytes) == len(export_timetable_xlsx(state))
 
 
 def test_ui_reset_confirmations_stay_open_and_cancel_safely(tmp_path: Path) -> None:

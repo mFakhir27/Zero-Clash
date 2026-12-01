@@ -64,6 +64,10 @@ WEIGHT_TARGET_STABILITY = 1
 PENALTY_REPEAT_SAME_DAY = 25
 PENALTY_REPEAT_BACK_TO_BACK = 15
 
+# Stage 2 academic pacing penalties (soft optimization only; never weaken hard constraints).
+PENALTY_SECTION_OVER_3_CONSECUTIVE = 28
+PENALTY_TEACHER_ZERO_FREE_PERIODS = 24
+
 
 @dataclass
 class _ActivityVars:
@@ -85,6 +89,7 @@ class _BuiltModel:
     time_pref_vars: dict[str, cp_model.IntVar]
     resource_pref_terms: list[cp_model.IntVar]
     repeat_penalty_terms: list[cp_model.LinearExpr]
+    pacing_penalty_terms: list[cp_model.LinearExpr]
     target_stability_term: cp_model.IntVar | None = None
 
 
@@ -406,6 +411,116 @@ def _build_repeat_session_penalties(
     return terms
 
 
+def _build_academic_pacing_penalties(
+    model: cp_model.CpModel,
+    state: ScheduleState,
+    activity_vars: Mapping[str, _ActivityVars],
+    person_avail_map: Mapping[str, set[tuple[DayOfWeek, int]]],
+    working_day_indices: Sequence[int],
+) -> list[cp_model.LinearExpr]:
+    """Build Stage-2 soft penalties for section consecutive overload and zero-free-period teacher days.
+
+    Both rules are strictly soft optimization objectives: they are never encoded as hard
+    constraints and only penalize configurations that exceed pacing thresholds, so strict
+    feasibility always takes precedence.
+    """
+    terms: list[cp_model.LinearExpr] = []
+
+    # (a) Penalize any academic section having > 3 consecutive classes on the same day.
+    by_group: dict[str, list[_ActivityVars]] = defaultdict(list)
+    for avars in activity_vars.values():
+        by_group[avars.activity.group_id].append(avars)
+
+    for group_id, g_vars in by_group.items():
+        n_group = len(g_vars)
+        if n_group <= 3:
+            continue
+
+        valid_sets = [set(av.valid_day_start_pairs) for av in g_vars]
+        chain_vars = [
+            model.NewIntVar(1, n_group, f"chain_{group_id}_{idx}")
+            for idx in range(n_group)
+        ]
+        has_edge = [False] * n_group
+        for i in range(n_group):
+            dur_i = g_vars[i].activity.duration_slots
+            next_starts_i = {(d_idx, s + dur_i) for d_idx, s in valid_sets[i]}
+            for j in range(n_group):
+                if i == j or not (next_starts_i & valid_sets[j]):
+                    continue
+                has_edge[i] = True
+                has_edge[j] = True
+                adj = model.NewBoolVar(f"adj_{group_id}_{i}_{j}")
+                model.Add(
+                    g_vars[i].week_start_var + dur_i == g_vars[j].week_start_var
+                ).OnlyEnforceIf(adj)
+                model.Add(
+                    g_vars[i].week_start_var + dur_i != g_vars[j].week_start_var
+                ).OnlyEnforceIf(adj.Not())
+                model.Add(chain_vars[j] >= chain_vars[i] + 1).OnlyEnforceIf(adj)
+
+        for idx in range(n_group):
+            if not has_edge[idx]:
+                continue
+            excess = model.NewIntVar(0, n_group - 3, f"consec_excess_{group_id}_{idx}")
+            model.Add(excess >= chain_vars[idx] - 3)
+            terms.append(excess * PENALTY_SECTION_OVER_3_CONSECUTIVE)
+
+    # (b) Penalize any teacher having zero free periods on a day where they teach.
+    profile = state.profile
+    by_person: dict[str, list[_ActivityVars]] = defaultdict(list)
+    for avars in activity_vars.values():
+        for person_id in activity_instructor_ids(avars.activity):
+            by_person[person_id].append(avars)
+
+    for person in state.people:
+        p_vars = by_person.get(person.id, [])
+        if not p_vars:
+            continue
+        p_avail = person_avail_map.get(person.id, set())
+        for d_idx in working_day_indices:
+            day = DAY_ORDER[d_idx]
+            day_avars = [
+                av for av in p_vars if any(d == d_idx for d, _ in av.valid_day_start_pairs)
+            ]
+            if not day_avars:
+                continue
+
+            open_day_slots = profile.open_slots_for_day(day)
+            avail_slot_count = sum(1 for slot in open_day_slots if (day, slot) in p_avail)
+            if avail_slot_count <= 0:
+                continue
+
+            min_dur = min(av.activity.duration_slots for av in day_avars)
+            min_free_slots = min(max(1, profile.default_period_slots), min_dur)
+            max_comfortable_slots = avail_slot_count - min_free_slots
+            possible_day_slots = sum(av.activity.duration_slots for av in day_avars)
+            if possible_day_slots <= max_comfortable_slots:
+                continue
+
+            is_on_day_vars: list[cp_model.IntVar] = []
+            for av in day_avars:
+                on_day = model.NewBoolVar(f"pday_{person.id}_{d_idx}_{av.activity.id}")
+                model.Add(av.day_var == d_idx).OnlyEnforceIf(on_day)
+                model.Add(av.day_var != d_idx).OnlyEnforceIf(on_day.Not())
+                is_on_day_vars.append(on_day)
+
+            teaches_on_day = model.NewBoolVar(f"teaches_{person.id}_{d_idx}")
+            model.AddMaxEquality(teaches_on_day, is_on_day_vars)
+
+            scheduled_slots_expr = sum(
+                av.activity.duration_slots * on_day
+                for av, on_day in zip(day_avars, is_on_day_vars)
+            )
+            zero_free = model.NewBoolVar(f"zero_free_{person.id}_{d_idx}")
+            model.Add(scheduled_slots_expr <= max_comfortable_slots).OnlyEnforceIf(
+                [teaches_on_day, zero_free.Not()]
+            )
+            terms.append(zero_free * PENALTY_TEACHER_ZERO_FREE_PERIODS)
+
+    return terms
+
+
 def _build_cp_model(
     state: ScheduleState,
     people_by_id: Mapping[str, Person],
@@ -419,6 +534,7 @@ def _build_cp_model(
     stability_target_id: str | None = None,
     required_days_map: Mapping[str, set[DayOfWeek]] | None = None,
     required_start_slots_map: Mapping[str, set[int]] | None = None,
+    include_pacing_penalties: bool = False,
 ) -> tuple[_BuiltModel | None, str | None]:
     """Construct a fresh CP-SAT model encoding all hard constraints and move indicators."""
     profile = state.profile
@@ -722,6 +838,18 @@ def _build_cp_model(
         if len(intervals) > 1:
             model.AddNoOverlap(intervals)
 
+    pacing_penalty_terms = (
+        _build_academic_pacing_penalties(
+            model=model,
+            state=state,
+            activity_vars=activity_vars,
+            person_avail_map=person_avail_map,
+            working_day_indices=working_day_indices,
+        )
+        if include_pacing_penalties
+        else []
+    )
+
     return (
         _BuiltModel(
             model=model,
@@ -730,6 +858,7 @@ def _build_cp_model(
             time_pref_vars=time_pref_vars,
             resource_pref_terms=resource_pref_terms,
             repeat_penalty_terms=_build_repeat_session_penalties(model, activity_vars),
+            pacing_penalty_terms=pacing_penalty_terms,
             target_stability_term=target_stability_term,
         ),
         None,
@@ -1003,6 +1132,7 @@ def solve_schedule(
         stability_target_id=stability_id,
         required_days_map=required_days_map,
         required_start_slots_map=required_start_slots_map,
+        include_pacing_penalties=True,
     )
     assert built2 is not None  # Identical hard constraints to built1.
 
@@ -1019,7 +1149,7 @@ def solve_schedule(
     pref_expr = sum(built2.time_pref_vars.values()) + sum(built2.resource_pref_terms)
     if built2.target_stability_term is not None:
         pref_expr = pref_expr + built2.target_stability_term * WEIGHT_TARGET_STABILITY
-    pref_expr = pref_expr - sum(built2.repeat_penalty_terms)
+    pref_expr = pref_expr - sum(built2.repeat_penalty_terms) - sum(built2.pacing_penalty_terms)
     if stage1_status == SolverOutcomeStatus.FEASIBLE and built2.moved_vars:
         built2.model.Maximize(pref_expr - 1000 * sum(built2.moved_vars.values()))
     else:
