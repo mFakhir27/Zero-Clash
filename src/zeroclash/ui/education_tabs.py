@@ -646,54 +646,56 @@ def render_review_and_create_section(active_state: ScheduleState) -> None:
     """Review the structured draft and create the workspace from it."""
     st.markdown("#### Review & Create")
     draft = _draft()
-    st.write(
-        f"Draft: {len(draft['groups'])} section(s), {len(draft['instructors'])} "
-        f"instructor(s), {len(draft['resources'])} room(s)/resource(s), "
-        f"{len(draft['subjects'])} subject requirement(s)."
-    )
     missing = wd.missing_information(draft)
-    if missing:
-        st.info("Still needed:\n\n" + "\n".join(f"- {item}" for item in missing))
-
     service: SchedulerService = st.session_state["zc_service"]
     existing = service.repository.describe_existing_workspace()
     # Each replacement needs its own tick, so clear it after a successful creation.
     if st.session_state.pop("zc_clear_replace_confirm", False):
         st.session_state["zc_confirm_replace_workspace"] = False
     confirm = False
-    if existing and (existing["groups"] or existing["activities"]):
-        st.info(
-            f"**Creating the new workspace replaces '{existing['institution_name']}'** "
-            f"({workspace_origin_label(active_state)}). Only one workspace is active at "
-            "a time. ZeroClash first saves a backup file of the current one, then makes "
-            "the new one active. Changes waiting for approval become stale."
+
+    with st.container(border=True, key="zc_card_review_create"):
+        st.write(
+            f"Draft: {len(draft['groups'])} section(s), {len(draft['instructors'])} "
+            f"instructor(s), {len(draft['resources'])} room(s)/resource(s), "
+            f"{len(draft['subjects'])} subject requirement(s)."
         )
-        confirm = st.checkbox(
-            f"Replace the active workspace '{existing['institution_name']}' "
-            f"({existing['activities']} classes, {existing['assignments']} placements). "
-            "A backup file is saved first.",
-            key="zc_confirm_replace_workspace",
-        )
-    if st.button(
-        "Create Institution Workspace", key="btn_create_workspace",
-        type="primary", disabled=bool(missing),
-    ):
-        try:
-            request = wd.build_workspace_request(draft, confirm_replace_existing=confirm)
-            result = service.create_institution_workspace(request, actor="human")
-            st.session_state["zc_pending_proposal_id"] = None
-            st.session_state["zc_last_turn_result"] = None
-            st.session_state["zc_clear_replace_confirm"] = True
-            backup = f" Backup: {result.backup_path}" if result.backup_path else ""
-            _flash(
-                "success",
-                f"{result.summary} Next, open Timetable > Generate.{backup}",
+        if missing:
+            st.info("Still needed:\n\n" + "\n".join(f"- {item}" for item in missing))
+
+        if existing and (existing["groups"] or existing["activities"]):
+            st.info(
+                f"**Creating the new workspace replaces '{existing['institution_name']}'** "
+                f"({workspace_origin_label(active_state)}). Only one workspace is active at "
+                "a time. ZeroClash first saves a backup file of the current one, then makes "
+                "the new one active. Changes waiting for approval become stale."
             )
-            st.rerun()
-        except (ZeroClashError, ValueError) as exc:
-            errors = getattr(exc, "errors", None)
-            text = "\n".join(f"- {e}" for e in errors) if isinstance(errors, list) else str(exc)
-            st.error(f"Workspace NOT created:\n\n{text}")
+            confirm = st.checkbox(
+                f"Replace the active workspace '{existing['institution_name']}' "
+                f"({existing['activities']} classes, {existing['assignments']} placements). "
+                "A backup file is saved first.",
+                key="zc_confirm_replace_workspace",
+            )
+        if st.button(
+            "Create Institution Workspace", key="btn_create_workspace",
+            type="primary", disabled=bool(missing),
+        ):
+            try:
+                request = wd.build_workspace_request(draft, confirm_replace_existing=confirm)
+                result = service.create_institution_workspace(request, actor="human")
+                st.session_state["zc_pending_proposal_id"] = None
+                st.session_state["zc_last_turn_result"] = None
+                st.session_state["zc_clear_replace_confirm"] = True
+                backup = f" Backup: {result.backup_path}" if result.backup_path else ""
+                _flash(
+                    "success",
+                    f"{result.summary} Next, open Timetable > Generate.{backup}",
+                )
+                st.rerun()
+            except (ZeroClashError, ValueError) as exc:
+                errors = getattr(exc, "errors", None)
+                text = "\n".join(f"- {e}" for e in errors) if isinstance(errors, list) else str(exc)
+                st.error(f"Workspace NOT created:\n\n{text}")
 
     blockers = analyze_timetable_feasibility(active_state)
     if blockers:
@@ -756,7 +758,9 @@ def _render_recovery_plan(state: ScheduleState) -> None:
             if changes:
                 st.dataframe(changes, width="stretch", hide_index=True)
             if st.button(
-                f"Commit Option {number}", key=f"btn_commit_option_{option.proposal_id}"
+                f"Commit Option {number}",
+                key=f"btn_commit_option_{option.proposal_id}",
+                type="primary",
             ):
                 ok, _ = approve_staged_proposal(option.proposal_id)
                 if ok:
@@ -786,7 +790,8 @@ def render_live_operations_section(active_state: ScheduleState) -> None:
         st.info("There is no committed timetable yet. Generate one first.")
         return
 
-    incident = st.selectbox("Incident Type", INCIDENT_TYPES, key="zc_incident_type")
+    with st.container(border=True, key="zc_card_incident_type"):
+        incident = st.selectbox("Incident Type", INCIDENT_TYPES, key="zc_incident_type")
     days = working_day_values(active_state.profile)
     allow_move = bool(st.session_state.get("zc_allow_move_others_authorized", False))
 
