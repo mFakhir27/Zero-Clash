@@ -132,11 +132,12 @@ def render_staged_proposal_banner(
     next_rev = pending_proposal.base_revision + 1
     changed_diffs = [d for d in pending_proposal.diffs if d.change_type != "UNCHANGED"]
     val_label = "0 Hard Clashes (PASS)" if pending_proposal.validation_passed else "VALIDATION FAILED"
+    val_pill_cls = "zc-pill-green" if pending_proposal.validation_passed else "zc-pill-red"
 
     st.markdown(
         f"""
         <div class="zc-staged-banner">
-            <div style="margin-bottom:0.35rem;">
+            <div style="margin-bottom:0.38rem;">
                 <span class="zc-staged-tag">PROPOSAL STAGED</span>
                 <strong>Base: Rev #{pending_proposal.base_revision} &rarr; Staging: Rev #{next_rev}</strong>
                 &nbsp;&middot;&nbsp;
@@ -144,9 +145,9 @@ def render_staged_proposal_banner(
                 &nbsp;
                 <span class="zc-pill zc-pill-green">Solver: {esc(pending_proposal.solver_status)} ({pending_proposal.solve_time_ms:.0f}ms)</span>
                 &nbsp;
-                <span class="zc-pill zc-pill-blue">Validator: {esc(val_label)}</span>
+                <span class="zc-pill {val_pill_cls}">Validator: {esc(val_label)}</span>
             </div>
-            <div style="font-size:0.9rem;color:#0F172A;margin-top:0.25rem;">
+            <div style="font-size:0.9rem;color:#F4F4F5;margin-top:0.25rem;">
                 <strong>Proposal <code>{esc(pending_proposal.proposal_id)}</code>:</strong>
                 {esc(pending_proposal.summary)}
             </div>
@@ -199,22 +200,37 @@ def render_staged_proposal_banner(
                 st.dataframe(diff_rows, width="stretch", hide_index=True)
 
 
-def _render_card_html(card: TimetableCardView) -> str:
+def _render_card_html(
+    card: TimetableCardView,
+    *,
+    group_variant: int | None = None,
+) -> str:
     esc = html.escape
     if card.kind == "jummah":
         return (
             f'<div class="zc-jummah-card">'
             f'<div class="zc-jummah-title">{esc(card.title)}</div>'
-            f'<div style="font-size:0.74rem;margin-bottom:0.15rem;">{esc(card.time_range)} &middot; Mandatory Lockout</div>'
+            f'<div style="font-size:0.74rem;color:#A7F3D0;margin-bottom:0.15rem;">{esc(card.time_range)} &middot; Mandatory Lockout</div>'
             f'<div class="zc-jummah-sub">{esc(card.badge_text)}</div>'
             f"</div>"
         )
 
     grp_upper = card.group_name.upper()
-    if "4A" in grp_upper:
+    if group_variant is not None:
+        variant = group_variant % 3
+    elif "4A" in grp_upper:
+        variant = 1
+    elif "6A" in grp_upper:
+        variant = 2
+    elif "2A" in grp_upper:
+        variant = 0
+    else:
+        variant = sum(ord(ch) for ch in grp_upper) % 3
+
+    if variant == 1:
         border_cls = "zc-session-card-bscs4a"
         grp_cls = "zc-group-badge zc-group-badge-4a"
-    elif "6A" in grp_upper:
+    elif variant == 2:
         border_cls = "zc-session-card-bscs6a"
         grp_cls = "zc-group-badge zc-group-badge-6a"
     else:
@@ -234,9 +250,9 @@ def _render_card_html(card: TimetableCardView) -> str:
         else ""
     )
     badge_color = (
-        "#92400E"
+        "#F59E0B"
         if card.badge_tone == "amber"
-        else ("#64748B" if card.badge_tone == "slate" else "#15803D")
+        else ("#A1A1AA" if card.badge_tone == "slate" else "#10B981")
     )
 
     instructor_text = esc(card.person_name)
@@ -253,7 +269,7 @@ def _render_card_html(card: TimetableCardView) -> str:
         f" &middot; {instructor_text}</div>"
         f'<div class="zc-card-footer">'
         f'<span class="{grp_cls}">{esc(card.group_name)}</span>'
-        f'<span style="color:{badge_color};font-weight:700;">{esc(card.badge_text)}</span>'
+        f'<span style="color:{badge_color};font-family:\'JetBrains Mono\',monospace;font-size:0.68rem;font-weight:600;">{esc(card.badge_text)}</span>'
         f"</div>"
         f"</div>"
     )
@@ -330,6 +346,9 @@ def _render_week_grid_html(
 ) -> str:
     """Build the week grid as one HTML block (no blank lines, so Markdown keeps it raw)."""
     esc = html.escape
+    group_variant_map = {
+        group.name.upper(): idx % 3 for idx, group in enumerate(active_state.groups)
+    }
     day_parts: list[str] = []
     for col_view in grid_columns:
         staged_note = (
@@ -342,7 +361,13 @@ def _render_week_grid_html(
             for brk in active_state.profile.breaks_for_day(col_view.day)
         )
         noun = "class" if col_view.session_count == 1 else "classes"
-        cards = "".join(_render_card_html(card) for card in col_view.cards)
+        cards = "".join(
+            _render_card_html(
+                card,
+                group_variant=group_variant_map.get(card.group_name.upper()),
+            )
+            for card in col_view.cards
+        )
         if not any(card.kind != "jummah" for card in col_view.cards):
             cards += '<div class="zc-day-empty">No classes in this view.</div>'
         day_parts.append(
